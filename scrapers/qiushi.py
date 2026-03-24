@@ -172,10 +172,22 @@ class QiushiScraper(BaseScraper):
 
         article.title_lines = extract_article_titles(content_html)
         if not article.title_lines:
-            article.title_lines = [article.title]
+            page_title = soup.find("title")
+            if page_title:
+                article.title_lines = [page_title.get_text(strip=True).split("-")[0].strip()]
+            elif article.title:
+                article.title_lines = [article.title]
+
+        if not article.title and article.title_lines:
+            article.title = article.title_lines[0]
 
         article.body_paragraphs = extract_body_paragraphs(content_html)
         article.extra_footnote = self._extract_extra_footnote(content_html)
+
+        if not article.footnote:
+            article.footnote = "来源：《求是》。"
+        if not article.source_label:
+            article.source_label = "《求是》"
 
         return article
 

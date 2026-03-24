@@ -8,15 +8,22 @@ Concepts:
   - Collection: a publication composed of categorised Articles
 """
 import json
+import re
 import time
 import uuid
 from datetime import date
 from pathlib import Path
+from urllib.parse import urlparse
 
 from flask import Flask, jsonify, request, send_file
 
 from scrapers import SCRAPERS
-from scrapers.base import Article
+from scrapers.base import (
+    Article,
+    extract_article_titles,
+    extract_body_paragraphs,
+    normalize_quotes,
+)
 from collection import Collection, CategoryGroup
 from docgen import generate_document
 
@@ -172,11 +179,163 @@ def api_fetch_detail(article_id):
     return jsonify(art.to_dict())
 
 
+@app.route("/api/articles/from-url", methods=["POST"])
+def api_from_url():
+    """
+    Import an article by URL. Auto-detects source type from domain.
+    Body: { url: "https://..." }
+    Returns the Article dict with full detail already fetched.
+    """
+    payload = request.get_json(force=True)
+    url = payload.get("url", "").strip()
+    if not url:
+        return jsonify({"error": "url is required"}), 400
+
+    source_type = _detect_source_type(url)
+    print(f"  URL import: {url} -> source_type={source_type}")
+
+    # Build a stub article
+    art = Article(
+        id=uuid.uuid4().hex[:12],
+        title="",
+        source_type=source_type,
+        url=url,
+        date=date.today(),
+        date_str=date.today().isoformat(),
+    )
+
+    # Use the appropriate scraper to fetch detail
+    scraper_cls = SCRAPERS.get(source_type)
+    if scraper_cls:
+        scraper = scraper_cls()
+        art = scraper.fetch_article_detail(art)
+    else:
+        art = _generic_fetch(art)
+
+    if not art.title:
+        art.title = "(无标题)"
+
+    _article_pool[art.id] = art
+    return jsonify(art.to_dict())
+
+
+@app.route("/api/articles/<article_id>", methods=["PUT"])
+def api_update_article(article_id):
+    """
+    Update an article in the pool (for editing title, body, footnote etc).
+    Body: partial Article dict with fields to update.
+    """
+    art = _article_pool.get(article_id)
+    if not art:
+        return jsonify({"error": "Article not found"}), 404
+
+    payload = request.get_json(force=True)
+
+    if "title" in payload:
+        art.title = payload["title"]
+        art.title_lines = [payload["title"]]
+    if "footnote" in payload:
+        art.footnote = payload["footnote"]
+    if "extra_footnote" in payload:
+        art.extra_footnote = payload["extra_footnote"]
+    if "source_label" in payload:
+        art.source_label = payload["source_label"]
+    if "body_text" in payload:
+        art.body_paragraphs = []
+        for line in payload["body_text"].split("\n"):
+            line = line.strip()
+            if line:
+                art.body_paragraphs.append([{"text": line, "bold": False}])
+
+    _article_pool[art.id] = art
+    return jsonify(art.to_dict())
+
+
 @app.route("/api/articles/clear", methods=["POST"])
 def api_clear_pool():
     """Clear all articles from the pool."""
     _article_pool.clear()
     return jsonify({"ok": True})
+
+
+def _detect_source_type(url: str) -> str:
+    """Detect source type from URL domain."""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if "news.cn" in host or "xinhuanet.com" in host or "xinhua" in host:
+        return "xinhua"
+    if "paper.people.com.cn" in host:
+        return "rmrb"
+    if "qstheory.cn" in host:
+        return "qiushi"
+    if "people.com.cn" in host:
+        return "people"
+    if "gov.cn" in host:
+        return "gov"
+    return "generic"
+
+
+def _generic_fetch(article: Article) -> Article:
+    """Fetch article detail from any URL using generic HTML parsing."""
+    import requests
+    from bs4 import BeautifulSoup
+
+    try:
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/120.0.0.0 Safari/537.36"
+            ),
+        }
+        resp = requests.get(article.url, headers=headers, timeout=15)
+        resp.encoding = resp.apparent_encoding or "utf-8"
+        soup = BeautifulSoup(resp.text, "lxml")
+    except Exception as e:
+        print(f"  [ERROR] Generic fetch failed: {e}")
+        return article
+
+    # Try to get title: prefer <h1>/<h2> with text, then <title> tag
+    if not article.title:
+        for tag in ["h1", "h2"]:
+            el = soup.find(tag)
+            if el and el.get_text(strip=True):
+                article.title = el.get_text(strip=True)
+                break
+        if not article.title and soup.title:
+            raw = soup.title.get_text(strip=True)
+            for sep in ["-", "_", "--", "|"]:
+                raw = raw.split(sep)[0]
+            article.title = raw.strip()
+
+    # Try to extract date from URL
+    dm = re.search(r"/(\d{4})[/-]?(\d{2})[/-]?(\d{2})/", article.url)
+    if dm:
+        try:
+            article.date = date(int(dm.group(1)), int(dm.group(2)), int(dm.group(3)))
+            article.date_str = article.date.isoformat()
+        except ValueError:
+            pass
+
+    # Find content area — try common patterns
+    content_div = (
+        soup.find("div", class_="rm_txt_con")
+        or soup.find("div", class_="article")
+        or soup.find("div", id="content")
+        or soup.find("div", class_="content")
+        or soup.find("article")
+        or soup.find("div", class_="text_c")
+    )
+    if content_div is None:
+        content_div = soup.find("body")
+
+    content_html = str(content_div) if content_div else ""
+    article.content_html = content_html
+    article.title_lines = extract_article_titles(content_html) or [article.title]
+    article.body_paragraphs = extract_body_paragraphs(content_html)
+    article.source_label = article.source_type
+
+    return article
 
 
 # ─── API: Collection ─────────────────────────────────

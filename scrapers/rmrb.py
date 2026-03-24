@@ -155,6 +155,12 @@ class RmrbScraper(BaseScraper):
                     title_lines.append(text)
 
         article.title_lines = title_lines if title_lines else [article.title]
+        if not article.title and article.title_lines:
+            article.title = article.title_lines[0]
+        if not article.footnote:
+            article.footnote = "来源：《人民日报》。"
+        if not article.source_label:
+            article.source_label = "《人民日报》"
         article.body_paragraphs = extract_body_paragraphs(content_html)
 
         # footnote was pre-set from the page number info during list fetch

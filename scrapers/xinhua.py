@@ -126,11 +126,21 @@ class XinhuaScraper(BaseScraper):
         article.content_html = content_html
 
         article.footnote = self._extract_xinhua_footnote(content_html, article.date)
+        if not article.footnote:
+            article.footnote = "来源：新华社。"
         article.source_label = article.footnote if article.footnote else "新华社"
 
         article.title_lines = extract_article_titles(content_html)
         if not article.title_lines:
-            article.title_lines = [article.title]
+            # Try <title> tag as fallback
+            page_title = soup.find("title")
+            if page_title:
+                article.title_lines = [page_title.get_text(strip=True).split("-")[0].strip()]
+            elif article.title:
+                article.title_lines = [article.title]
+
+        if not article.title and article.title_lines:
+            article.title = article.title_lines[0]
 
         article.body_paragraphs = extract_body_paragraphs(
             content_html, source_footnote=article.footnote

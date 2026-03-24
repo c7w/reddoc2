@@ -384,24 +384,28 @@ def _update_cover(doc, collection: Collection):
     run_dt = p3.add_run(date_str)
     set_run_font(run_dt, size=Pt(14), bold=True)
 
-    # Insert thematic title + abstract after the divider line (para 4)
+    # Insert thematic title + abstract AFTER the divider line (para 4)
+    # Template: [0]title [1]period [2]empty [3]editor [4]divider [5]empty [6]"目 录"
     if collection.title or collection.abstract:
-        # Find para 4 (the ——— divider)
-        insert_after = doc.paragraphs[3]
+        divider_para = doc.paragraphs[4]  # the ——— divider line
+        insert_after = divider_para
 
         if collection.title:
+            # Empty line before title
+            spacer = _insert_paragraph_after(doc, insert_after)
+            insert_after = spacer
+
             title_para = _insert_paragraph_after(doc, insert_after)
             title_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
             run_t = title_para.add_run(collection.title)
             set_run_font(run_t, ea_font="黑体", size=Pt(15), bold=True)
-            # Add underline
             rpr = run_t._element.get_or_add_rPr()
             u_el = etree.SubElement(rpr, qn("w:u"))
             u_el.set(qn("w:val"), "single")
             insert_after = title_para
 
         if collection.abstract:
-            # Empty line before abstract
+            # Empty line before abstract body
             spacer = _insert_paragraph_after(doc, insert_after)
             insert_after = spacer
 
@@ -448,19 +452,15 @@ def _replace_toc_entries(doc, collection: Collection):
 
     global_art_idx = 0
     for cat_idx, cat_group in enumerate(collection.categories):
-        # Category header line (bold)
+        # Category header line — bold, no dot leader, no page number
         cat_para = _insert_paragraph_after(doc, last_inserted, "toc 1")
-        p_el = cat_para._element
-        ppr = p_el.get_or_add_pPr()
-        ppr_rpr = _make_toc_category_rpr_xml()
-        ppr.append(ppr_rpr)
-
-        r_cat = etree.SubElement(p_el, qn("w:r"))
-        rpr_cat = _make_toc_category_rpr_xml()
-        b_el = etree.SubElement(rpr_cat, qn("w:b"))
-        r_cat.append(rpr_cat)
-        t_cat = etree.SubElement(r_cat, qn("w:t"))
-        t_cat.text = cat_group.name
+        run_cat = cat_para.add_run(cat_group.name)
+        set_run_font(
+            run_cat,
+            ea_font=FONT_TOC_EA,
+            latin_font=FONT_TOC_LATIN,
+            bold=True,
+        )
         last_inserted = cat_para
 
         # Article entries under this category
