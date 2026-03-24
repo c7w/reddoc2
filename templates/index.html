@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RedDoc2 - 学习参考资料文档生成</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.6/Sortable.min.js"></script>
+  <style>
+    [v-cloak] { display: none; }
+    .sortable-ghost { opacity: 0.4; background: #fef2f2 !important; }
+    .sortable-chosen { box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
+    .sortable-drag { opacity: 0.9; }
+    .pool-item { cursor: pointer; transition: all 0.15s ease; }
+    .pool-item:hover { background: #fef2f2; }
+    .selected-item { cursor: grab; }
+    .selected-item:active { cursor: grabbing; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+    .btn-primary { background: #dc2626; color: white; transition: background 0.15s; }
+    .btn-primary:hover { background: #b91c1c; }
+    .btn-primary:disabled { background: #9ca3af; cursor: not-allowed; }
+    .btn-outline { border: 1px solid #d1d5db; color: #374151; transition: all 0.15s; }
+    .btn-outline:hover { background: #f9fafb; border-color: #9ca3af; }
+    .btn-danger { background: #fee2e2; color: #dc2626; border: 1px solid #fecaca; transition: all 0.15s; }
+    .btn-danger:hover { background: #fecaca; }
+    input[type="date"], input[type="text"], textarea, select {
+      border: 1px solid #d1d5db; border-radius: 0.375rem;
+      padding: 0.375rem 0.75rem; font-size: 0.875rem;
+      outline: none; transition: border-color 0.15s;
+    }
+    input:focus, textarea:focus, select:focus { border-color: #dc2626; box-shadow: 0 0 0 2px rgba(220,38,38,0.1); }
+    textarea { resize: vertical; min-height: 4rem; }
+    .src-badge {
+      font-size: 0.65rem; padding: 1px 6px;
+      border-radius: 9999px; white-space: nowrap;
+    }
+    .cat-card {
+      border: 1px solid #e5e7eb; border-radius: 0.5rem;
+      background: white; overflow: hidden;
+    }
+    .cat-card-header {
+      background: #f9fafb; padding: 0.5rem 1rem;
+      border-bottom: 1px solid #e5e7eb;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+  </style>
+</head>
+<body class="bg-gray-50 min-h-screen">
+
+<div id="app" v-cloak class="max-w-7xl mx-auto px-4 py-6">
+
+  <!-- Header -->
+  <header class="flex items-center justify-between mb-8">
+    <div>
+      <h1 class="text-2xl font-bold text-gray-900">学习参考资料</h1>
+      <p class="text-sm text-gray-500 mt-0.5">RedDoc2 · 多来源文章采集与排版系统</p>
+    </div>
+    <span class="text-xs text-gray-400">v2.0</span>
+  </header>
+
+  <!-- Steps indicator -->
+  <div class="flex items-center justify-center gap-0 mb-8">
+    <template v-for="(s, i) in steps" :key="i">
+      <div class="flex items-center cursor-pointer" @click="goStep(i)">
+        <div class="flex items-center gap-2 px-4 py-2 rounded-full transition-all"
+             :class="currentStep === i ? 'bg-red-600 text-white' : (i < currentStep ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-400')">
+          <span class="w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold"
+                :class="i < currentStep ? 'bg-green-500 text-white' : ''">
+            <template v-if="i < currentStep">&#10003;</template>
+            <template v-else>{{ i + 1 }}</template>
+          </span>
+          <span class="text-sm font-medium">{{ s }}</span>
+        </div>
+      </div>
+      <div v-if="i < steps.length - 1" class="w-12 h-px bg-gray-300 mx-1"></div>
+    </template>
+  </div>
+
+  <!-- ═══════════ STEP 1: Article Pool ═══════════ -->
+  <div v-show="currentStep === 0">
+
+    <!-- Scrape controls -->
+    <div class="bg-white rounded-lg shadow-sm border border-gray-200 p-4 mb-4">
+      <div class="flex items-center gap-4 flex-wrap">
+        <div class="flex items-center gap-2">
+          <label class="text-sm font-medium text-gray-700">起始日期</label>
+          <input type="date" v-model="startDate">
+        </div>
+        <div class="flex items-center gap-2">
+          <label class="text-sm font-medium text-gray-700">结束日期</label>
+          <input type="date" v-model="endDate">
+        </div>
+        <div class="flex items-center gap-2">
+          <label v-for="src in sourceOptions" :key="src.key"
+                 class="inline-flex items-center gap-1 text-sm cursor-pointer select-none">
+            <input type="checkbox" v-model="selectedSources" :value="src.key"
+                   class="accent-red-600">
+            <span>{{ src.label }}</span>
+          </label>
+        </div>
+        <button class="btn-primary px-4 py-2 rounded-lg text-sm font-medium"
+                :disabled="scraping || !startDate || !endDate || !selectedSources.length"
+                @click="scrapeArticles">
+          <span v-if="scraping">抓取中...</span>
+          <span v-else>抓取文章</span>
+        </button>
+        <span v-if="scrapeResult" class="text-xs text-gray-400">{{ scrapeResult }}</span>
+      </div>
+    </div>
+
+    <!-- Manual add -->
+    <div class="bg-white rounded-lg shadow-sm border border-gray-200 p-4 mb-4">
+      <div class="flex items-center justify-between mb-3">
+        <h3 class="text-sm font-semibold text-gray-700">手动添加文章</h3>
+        <button class="text-xs text-gray-500 underline" @click="showManualAdd = !showManualAdd">
+          {{ showManualAdd ? '收起' : '展开' }}
+        </button>
+      </div>
+      <div v-show="showManualAdd" class="space-y-3">
+        <div class="grid grid-cols-3 gap-3">
+          <input type="text" v-model="manualForm.title" placeholder="文章标题" class="col-span-2">
+          <input type="date" v-model="manualForm.date">
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <input type="text" v-model="manualForm.source_label" placeholder="来源标注 (如：来源：《求是》2026年第1期。)">
+          <input type="text" v-model="manualForm.footnote" placeholder="脚注文本 (可留空)">
+        </div>
+        <textarea v-model="manualForm.body_text" placeholder="正文内容 (每段用换行分隔)" rows="4" class="w-full"></textarea>
+        <div class="flex items-center gap-2">
+          <button class="btn-primary px-4 py-1.5 rounded text-sm" @click="addManualArticle"
+                  :disabled="!manualForm.title">添加文章</button>
+          <input type="text" v-model="manualForm.extra_footnote" placeholder="附加脚注 (如：这是习近平总书记在…的讲话)" class="flex-1">
+        </div>
+      </div>
+    </div>
+
+    <!-- Article pool list -->
+    <div class="bg-white rounded-lg shadow-sm border border-gray-200">
+      <div class="px-4 py-3 border-b border-gray-100 flex items-center justify-between">
+        <h3 class="text-sm font-semibold text-gray-700">
+          文章池
+          <span class="font-normal text-gray-400">({{ poolArticles.length }} 篇)</span>
+        </h3>
+        <div class="flex items-center gap-2">
+          <input type="text" v-model="poolSearch" placeholder="搜索标题..." class="text-xs w-40">
+          <button v-if="poolArticles.length" class="text-xs text-gray-400 hover:text-red-500" @click="clearPool">清空</button>
+        </div>
+      </div>
+      <div class="overflow-y-auto" style="max-height: 500px;">
+        <div v-if="!poolArticles.length" class="p-8 text-center text-gray-400 text-sm">
+          请先抓取文章或手动添加
+        </div>
+        <div v-for="art in filteredPool" :key="art.id"
+             class="pool-item px-4 py-2 border-b border-gray-50 flex items-center gap-2">
+          <input type="checkbox" :value="art.id" v-model="selectedArticleIds" class="accent-red-600 shrink-0">
+          <span class="flex-1 text-sm text-gray-800 leading-snug">{{ art.title }}</span>
+          <span class="text-xs text-gray-400 shrink-0">{{ formatDate(art.date) }}</span>
+          <span class="src-badge shrink-0"
+                :style="{ background: srcColor(art.source_type) + '20', color: srcColor(art.source_type) }">
+            {{ srcLabel(art.source_type) }}
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <div class="mt-4 flex justify-end">
+      <button class="btn-primary px-6 py-2 rounded-lg text-sm font-medium"
+              @click="currentStep = 1">
+        下一步: 构建文集 &rarr;
+      </button>
+    </div>
+  </div>
+
+  <!-- ═══════════ STEP 2: Collection Builder ═══════════ -->
+  <div v-show="currentStep === 1">
+    <div class="grid grid-cols-5 gap-4" style="min-height: 500px;">
+
+      <!-- Left sidebar: available articles -->
+      <div class="col-span-2 bg-white rounded-lg shadow-sm border border-gray-200 flex flex-col">
+        <div class="px-4 py-3 border-b border-gray-100">
+          <h3 class="text-sm font-semibold text-gray-700">可用文章</h3>
+          <input type="text" v-model="collSearch" placeholder="搜索标题..." class="text-xs w-full mt-2">
+        </div>
+        <div class="overflow-y-auto flex-1" style="max-height: 600px;">
+          <div v-if="!availableArticles.length" class="p-6 text-center text-gray-400 text-sm">
+            没有可用文章，请在第一步添加
+          </div>
+          <div v-for="art in filteredAvailable" :key="art.id"
+               class="pool-item px-4 py-2 border-b border-gray-50 flex items-center gap-2"
+               @click="addArticleToCategory(art)">
+            <span class="flex-1 text-sm text-gray-800 leading-snug">{{ art.title }}</span>
+            <span class="text-xs text-gray-400 shrink-0">{{ formatDate(art.date) }}</span>
+            <span class="src-badge shrink-0"
+                  :style="{ background: srcColor(art.source_type) + '20', color: srcColor(art.source_type) }">
+              {{ srcLabel(art.source_type) }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: Collection categories -->
+      <div class="col-span-3 space-y-4">
+        <!-- Add category -->
+        <div class="flex items-center gap-2">
+          <input type="text" v-model="newCatName" placeholder="新分类名称（如：学习贯彻两会精神）" class="flex-1">
+          <button class="btn-primary px-4 py-2 rounded-lg text-sm" @click="addCategory" :disabled="!newCatName.trim()">
+            添加分类
+          </button>
+        </div>
+
+        <div v-if="!collection.categories.length" class="bg-white rounded-lg shadow-sm border border-gray-200 p-8 text-center text-gray-400 text-sm">
+          请先添加一个分类，然后从左侧点击文章添加到分类中
+        </div>
+
+        <!-- Category cards -->
+        <div v-for="(cat, catIdx) in collection.categories" :key="catIdx" class="cat-card">
+          <div class="cat-card-header">
+            <div class="flex items-center gap-2">
+              <span class="font-semibold text-sm text-gray-700">{{ cat.name }}</span>
+              <span class="text-xs text-gray-400">({{ cat.articles.length }} 篇)</span>
+              <span v-if="activeCatIdx === catIdx"
+                    class="text-xs bg-red-100 text-red-600 px-2 py-0.5 rounded-full">当前</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <button class="text-xs text-red-500 hover:text-red-700" @click="activeCatIdx = catIdx">选为当前</button>
+              <button class="text-xs text-gray-400 hover:text-red-500" @click="removeCategory(catIdx)">删除</button>
+            </div>
+          </div>
+          <div :ref="el => setCatListRef(el, catIdx)" class="min-h-[40px]">
+            <div v-if="!cat.articles.length" class="px-4 py-3 text-xs text-gray-400">
+              点击左侧文章添加到此分类
+            </div>
+            <div v-for="(art, artIdx) in cat.articles" :key="art.id"
+                 class="selected-item px-4 py-2 border-b border-gray-100 flex items-center gap-2 bg-white hover:bg-red-50/30"
+                 :data-id="art.id">
+              <span class="w-5 h-5 rounded-full bg-red-100 text-red-700 flex items-center justify-center text-xs font-bold shrink-0">
+                {{ artIdx + 1 }}
+              </span>
+              <span class="flex-1 text-sm text-gray-800 leading-snug">{{ art.title }}</span>
+              <span class="text-xs text-gray-400 shrink-0">{{ formatDate(art.date) }}</span>
+              <button class="ml-1 w-5 h-5 flex items-center justify-center rounded-full text-gray-300 hover:text-red-500 hover:bg-red-50 text-xs"
+                      @click.stop="removeArticleFromCategory(catIdx, artIdx)">&#10005;</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="mt-4 flex justify-between">
+      <button class="btn-outline px-6 py-2 rounded-lg text-sm" @click="currentStep = 0">&larr; 上一步</button>
+      <button class="btn-primary px-6 py-2 rounded-lg text-sm font-medium"
+              :disabled="!collection.categories.length"
+              @click="currentStep = 2">
+        下一步: 摘要与配置 &rarr;
+      </button>
+    </div>
+  </div>
+
+  <!-- ═══════════ STEP 3: Abstract & Config ═══════════ -->
+  <div v-show="currentStep === 2">
+    <div class="max-w-2xl mx-auto space-y-4">
+      <!-- Abstract -->
+      <div class="bg-white rounded-lg shadow-sm border border-gray-200 p-6">
+        <h3 class="text-lg font-semibold text-gray-800 mb-4">前言摘要</h3>
+        <div class="space-y-3">
+          <div>
+            <label class="text-sm font-medium text-gray-700 block mb-1">专辑主题</label>
+            <input type="text" v-model="collection.title" class="w-full" placeholder="如：学习贯彻2026年全国两会精神专辑">
+          </div>
+          <div>
+            <label class="text-sm font-medium text-gray-700 block mb-1">编者按 / 摘要正文</label>
+            <textarea v-model="collection.abstract" rows="6" class="w-full"
+                      placeholder="输入前言摘要内容，每段用换行分隔..."></textarea>
+          </div>
+        </div>
+      </div>
+
+      <!-- Period & metadata -->
+      <div class="bg-white rounded-lg shadow-sm border border-gray-200 p-6">
+        <h3 class="text-lg font-semibold text-gray-800 mb-4">文档配置</h3>
+        <div class="space-y-4">
+          <div class="flex items-center gap-4">
+            <label class="w-24 text-sm font-medium text-gray-700 text-right">当前期数</label>
+            <input type="text" v-model="collection.period_number" class="w-24" placeholder="如：3">
+            <label class="text-sm font-medium text-gray-700">总期数</label>
+            <input type="text" v-model="collection.total_period" class="w-24" placeholder="如：369">
+          </div>
+          <div class="flex items-center gap-4">
+            <label class="w-24 text-sm font-medium text-gray-700 text-right">出版日期</label>
+            <input type="date" v-model="pubDateStr">
+          </div>
+          <hr class="border-gray-100">
+          <div class="flex items-center gap-4">
+            <label class="w-24 text-sm font-medium text-gray-700 text-right">审核</label>
+            <input type="text" v-model="collection.reviewer" class="flex-1">
+          </div>
+          <div class="flex items-center gap-4">
+            <label class="w-24 text-sm font-medium text-gray-700 text-right">责任编辑</label>
+            <input type="text" v-model="collection.editors" class="flex-1">
+          </div>
+          <div class="flex items-center gap-4">
+            <label class="w-24 text-sm font-medium text-gray-700 text-right">网站</label>
+            <input type="text" v-model="collection.website" class="flex-1">
+          </div>
+          <div class="flex items-center gap-4">
+            <label class="w-24 text-sm font-medium text-gray-700 text-right">联系电话</label>
+            <input type="text" v-model="collection.phone" class="flex-1">
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="mt-6 flex justify-between max-w-2xl mx-auto">
+      <button class="btn-outline px-6 py-2 rounded-lg text-sm" @click="currentStep = 1">&larr; 上一步</button>
+      <button class="btn-primary px-6 py-2 rounded-lg text-sm font-medium" @click="currentStep = 3">
+        下一步: 生成文档 &rarr;
+      </button>
+    </div>
+  </div>
+
+  <!-- ═══════════ STEP 4: Generate ═══════════ -->
+  <div v-show="currentStep === 3">
+    <div class="max-w-2xl mx-auto">
+      <!-- Summary -->
+      <div class="bg-white rounded-lg shadow-sm border border-gray-200 p-6 mb-4">
+        <h3 class="text-lg font-semibold text-gray-800 mb-4">生成预览</h3>
+
+        <div class="grid grid-cols-2 gap-4 text-sm mb-4">
+          <div><span class="text-gray-500">专辑主题：</span><span class="font-medium">{{ collection.title || '(未设置)' }}</span></div>
+          <div><span class="text-gray-500">期数：</span><span class="font-medium">{{ collection.period_number ? `第${collection.period_number}期 (总第${collection.total_period}期)` : '(未设置)' }}</span></div>
+          <div><span class="text-gray-500">审核：</span><span class="font-medium">{{ collection.reviewer || '-' }}</span></div>
+          <div><span class="text-gray-500">责任编辑：</span><span class="font-medium">{{ collection.editors || '-' }}</span></div>
+        </div>
+
+        <div v-for="(cat, catIdx) in collection.categories" :key="catIdx"
+             class="border border-gray-100 rounded-lg overflow-hidden mb-3">
+          <div class="bg-gray-50 px-3 py-1.5 text-xs font-semibold text-gray-600 border-b">{{ cat.name }} ({{ cat.articles.length }} 篇)</div>
+          <div v-for="(art, idx) in cat.articles" :key="art.id"
+               class="px-3 py-1.5 border-b border-gray-50 flex items-center gap-2 text-sm">
+            <span class="text-gray-400 font-mono text-xs w-5">{{ idx + 1 }}.</span>
+            <span class="flex-1 text-gray-800">{{ art.title }}</span>
+            <span class="text-xs text-gray-400">{{ formatDate(art.date) }}</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Generate -->
+      <div class="bg-white rounded-lg shadow-sm border border-gray-200 p-6 text-center">
+        <button class="btn-primary px-8 py-3 rounded-lg text-base font-bold"
+                :disabled="generating" @click="generateDoc">
+          <span v-if="generating">
+            <svg class="animate-spin -ml-1 mr-2 h-4 w-4 text-white inline" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+            </svg>
+            正在生成文档...
+          </span>
+          <span v-else>生成 Word 文档</span>
+        </button>
+
+        <div v-if="generateError" class="mt-4 text-sm text-red-600 bg-red-50 rounded-lg px-4 py-2">{{ generateError }}</div>
+
+        <div v-if="downloadUrl" class="mt-4">
+          <div class="text-green-600 font-medium mb-2">&#10003; 文档生成成功！</div>
+          <a :href="downloadUrl"
+             class="inline-flex items-center gap-2 bg-green-600 text-white px-6 py-2 rounded-lg text-sm font-medium hover:bg-green-700 transition-colors">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>
+            </svg>
+            下载 {{ downloadFilename }}
+          </a>
+          <p class="text-sm text-red-600 font-bold mt-3">提示：在 Word 中打开后按 Ctrl+A → F9 更新目录页码</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="mt-6 flex justify-start max-w-2xl mx-auto">
+      <button class="btn-outline px-6 py-2 rounded-lg text-sm" @click="currentStep = 2">&larr; 上一步</button>
+    </div>
+  </div>
+
+</div>
+
+<script>
+const { createApp, ref, reactive, computed, watch, onMounted, nextTick } = Vue;
+
+createApp({
+  setup() {
+    const steps = ['文章采集', '构建文集', '摘要与配置', '生成文档'];
+    const currentStep = ref(0);
+
+    const goStep = (i) => { currentStep.value = i; };
+
+    // Source config
+    const sourceOptions = [
+      { key: 'xinhua', label: '新华社' },
+      { key: 'rmrb', label: '人民日报' },
+      { key: 'qiushi', label: '求是' },
+    ];
+    const srcColors = {
+      xinhua: '#dc2626', rmrb: '#ea580c', qiushi: '#7c3aed',
+      gov: '#0891b2', people: '#65a30d', manual: '#475569',
+    };
+    const srcLabels = {
+      xinhua: '新华社', rmrb: '人民日报', qiushi: '求是',
+      gov: '政府网', people: '人民网', manual: '手动',
+    };
+    const srcColor = (t) => srcColors[t] || '#6b7280';
+    const srcLabel = (t) => srcLabels[t] || t;
+
+    // Step 1: Article pool
+    const startDate = ref('');
+    const endDate = ref('');
+    const selectedSources = ref(['xinhua', 'rmrb', 'qiushi']);
+    const scraping = ref(false);
+    const scrapeResult = ref('');
+    const poolArticles = ref([]);
+    const selectedArticleIds = ref([]);
+    const poolSearch = ref('');
+    const showManualAdd = ref(false);
+    const manualForm = reactive({
+      title: '', date: '', source_label: '', footnote: '',
+      extra_footnote: '', body_text: '',
+    });
+
+    const filteredPool = computed(() => {
+      const s = poolSearch.value.toLowerCase();
+      return poolArticles.value.filter(a => !s || a.title.toLowerCase().includes(s));
+    });
+
+    const formatDate = (d) => {
+      if (!d) return '';
+      const parts = d.split('-');
+      return `${parseInt(parts[1])}月${parseInt(parts[2])}日`;
+    };
+
+    async function scrapeArticles() {
+      scraping.value = true;
+      scrapeResult.value = '';
+      try {
+        const resp = await fetch('/api/scrape', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sources: selectedSources.value,
+            start_date: startDate.value,
+            end_date: endDate.value,
+          }),
+        });
+        const data = await resp.json();
+        if (data.error) { alert(data.error); return; }
+        await refreshPool();
+        scrapeResult.value = `新增 ${data.new_count} 篇，共 ${data.total_pool} 篇`;
+      } catch (e) {
+        alert('抓取失败: ' + e.message);
+      } finally {
+        scraping.value = false;
+      }
+    }
+
+    async function refreshPool() {
+      const resp = await fetch('/api/articles');
+      poolArticles.value = await resp.json();
+    }
+
+    async function addManualArticle() {
+      try {
+        const resp = await fetch('/api/articles', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(manualForm),
+        });
+        const art = await resp.json();
+        poolArticles.value.unshift(art);
+        manualForm.title = '';
+        manualForm.body_text = '';
+        manualForm.footnote = '';
+        manualForm.extra_footnote = '';
+        manualForm.source_label = '';
+      } catch (e) {
+        alert('添加失败: ' + e.message);
+      }
+    }
+
+    async function clearPool() {
+      await fetch('/api/articles/clear', { method: 'POST' });
+      poolArticles.value = [];
+      selectedArticleIds.value = [];
+    }
+
+    // Step 2: Collection builder
+    const collection = reactive({
+      title: '',
+      abstract: '',
+      period_number: '',
+      total_period: '',
+      pub_date: new Date().toISOString().split('T')[0],
+      categories: [],
+      reviewer: '',
+      editors: '',
+      website: '',
+      phone: '',
+    });
+    const activeCatIdx = ref(0);
+    const newCatName = ref('');
+    const collSearch = ref('');
+    const catListRefs = {};
+    const sortableInstances = {};
+
+    const pubDateStr = computed({
+      get: () => collection.pub_date,
+      set: (v) => { collection.pub_date = v; },
+    });
+
+    const usedArticleIds = computed(() => {
+      const ids = new Set();
+      for (const cat of collection.categories) {
+        for (const art of cat.articles) ids.add(art.id);
+      }
+      return ids;
+    });
+
+    const availableArticles = computed(() =>
+      poolArticles.value.filter(a => !usedArticleIds.value.has(a.id))
+    );
+
+    const filteredAvailable = computed(() => {
+      const s = collSearch.value.toLowerCase();
+      return availableArticles.value.filter(a => !s || a.title.toLowerCase().includes(s));
+    });
+
+    function addCategory() {
+      const name = newCatName.value.trim();
+      if (!name) return;
+      collection.categories.push({ name, articles: [] });
+      activeCatIdx.value = collection.categories.length - 1;
+      newCatName.value = '';
+      nextTick(() => initSortableForCat(collection.categories.length - 1));
+    }
+
+    function removeCategory(idx) {
+      collection.categories.splice(idx, 1);
+      if (activeCatIdx.value >= collection.categories.length) {
+        activeCatIdx.value = Math.max(0, collection.categories.length - 1);
+      }
+    }
+
+    function addArticleToCategory(art) {
+      if (collection.categories.length === 0) {
+        alert('请先添加一个分类');
+        return;
+      }
+      const cat = collection.categories[activeCatIdx.value];
+      if (cat.articles.some(a => a.id === art.id)) return;
+      cat.articles.push({ ...art });
+    }
+
+    function removeArticleFromCategory(catIdx, artIdx) {
+      collection.categories[catIdx].articles.splice(artIdx, 1);
+    }
+
+    function setCatListRef(el, idx) {
+      if (el) {
+        catListRefs[idx] = el;
+        nextTick(() => initSortableForCat(idx));
+      }
+    }
+
+    function initSortableForCat(idx) {
+      if (sortableInstances[idx]) sortableInstances[idx].destroy();
+      const el = catListRefs[idx];
+      if (!el) return;
+      sortableInstances[idx] = Sortable.create(el, {
+        animation: 150,
+        ghostClass: 'sortable-ghost',
+        chosenClass: 'sortable-chosen',
+        handle: '.selected-item',
+        onEnd(evt) {
+          const cat = collection.categories[idx];
+          if (!cat) return;
+          const arr = [...cat.articles];
+          const [moved] = arr.splice(evt.oldIndex, 1);
+          arr.splice(evt.newIndex, 0, moved);
+          cat.articles = arr;
+        },
+      });
+    }
+
+    // Step 4: Generate
+    const generating = ref(false);
+    const generateError = ref('');
+    const downloadUrl = ref('');
+    const downloadFilename = ref('');
+
+    async function generateDoc() {
+      generating.value = true;
+      generateError.value = '';
+      downloadUrl.value = '';
+
+      // Save collection to server first
+      try {
+        await fetch('/api/collection', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(collection),
+        });
+
+        const resp = await fetch('/api/generate', { method: 'POST' });
+        const data = await resp.json();
+        if (data.error) {
+          generateError.value = data.error;
+        } else {
+          downloadUrl.value = data.download_url;
+          downloadFilename.value = data.filename;
+        }
+      } catch (e) {
+        generateError.value = '生成失败: ' + e.message;
+      } finally {
+        generating.value = false;
+      }
+    }
+
+    // Init
+    onMounted(async () => {
+      const today = new Date();
+      const lastMonth = new Date(today);
+      lastMonth.setDate(today.getDate() - 30);
+      endDate.value = today.toISOString().split('T')[0];
+      startDate.value = lastMonth.toISOString().split('T')[0];
+
+      try {
+        const resp = await fetch('/api/config');
+        const cfg = await resp.json();
+        collection.reviewer = cfg.reviewer || '';
+        collection.editors = cfg.editors || '';
+        collection.website = cfg.website || '';
+        collection.phone = cfg.phone || '';
+      } catch (e) { /* use defaults */ }
+
+      await refreshPool();
+    });
+
+    return {
+      steps, currentStep, goStep,
+      sourceOptions, srcColor, srcLabel,
+      startDate, endDate, selectedSources, scraping, scrapeResult,
+      poolArticles, selectedArticleIds, poolSearch, filteredPool,
+      showManualAdd, manualForm,
+      scrapeArticles, addManualArticle, clearPool, formatDate,
+      collection, activeCatIdx, newCatName, collSearch, pubDateStr,
+      availableArticles, filteredAvailable,
+      addCategory, removeCategory, addArticleToCategory, removeArticleFromCategory,
+      setCatListRef,
+      generating, generateError, downloadUrl, downloadFilename, generateDoc,
+    };
+  },
+}).mount('#app');
+</script>
+
+</body>
+</html>

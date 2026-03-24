@@ -1,0 +1,210 @@
+"""
+Base scraper and Article data model.
+
+Article is the fundamental unit — an independent entity that can come from
+web scraping or manual input.
+"""
+import re
+import uuid
+from dataclasses import dataclass, field, asdict
+from datetime import date, datetime
+from typing import Optional
+
+from bs4 import BeautifulSoup, NavigableString
+
+
+@dataclass
+class Article:
+    """
+    A single article, independent of any collection.
+
+    Fields
+    ------
+    id          : Unique identifier (UUID string).
+    title       : Display title.
+    source_type : One of "xinhua", "rmrb", "qiushi", "gov", "people", "manual".
+    source_label: Human-readable source, e.g. "新华社北京2026年3月5日电".
+    url         : Original URL (empty for manual articles).
+    date        : Publication date.
+    content_html: Raw HTML body (empty for manual articles that provide text).
+    footnote    : Primary footnote text.
+    extra_footnote: Secondary footnote (e.g. "这是习近平总书记…的讲话").
+    title_lines : Title broken into display lines.
+    body_paragraphs: Rich-text segments list.
+                     Each paragraph: [{"text": str, "bold": bool}, ...]
+    """
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    title: str = ""
+    source_type: str = "manual"
+    source_label: str = ""
+    url: str = ""
+    date: date = field(default_factory=date.today)
+    date_str: str = ""
+    content_html: str = ""
+    footnote: str = ""
+    extra_footnote: str = ""
+    title_lines: list[str] = field(default_factory=list)
+    body_paragraphs: list[list[dict]] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["date"] = self.date.isoformat()
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Article":
+        d = dict(d)
+        if isinstance(d.get("date"), str):
+            d["date"] = date.fromisoformat(d["date"])
+        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+
+
+# ─── Shared text utilities ────────────────────────────
+
+RE_REPORTER = re.compile(r"[（\(]\s*记者[^）\)]{1,30}[）\)]\s*$")
+
+
+def normalize_quotes(text: str) -> str:
+    """Replace ASCII quotes with full-width Chinese quotes."""
+    result = []
+    open_dq = True
+    open_sq = True
+    for ch in text:
+        if ch == '"':
+            result.append("\u201c" if open_dq else "\u201d")
+            open_dq = not open_dq
+        elif ch == "'":
+            result.append("\u2018" if open_sq else "\u2019")
+            open_sq = not open_sq
+        else:
+            result.append(ch)
+    return "".join(result)
+
+
+def parse_segments(element) -> list[dict]:
+    """Walk element children and return [{text, bold}, ...]."""
+    segments: list[dict] = []
+    for child in element.children:
+        if isinstance(child, NavigableString):
+            t = normalize_quotes(re.sub(r"\s+", " ", str(child)))
+            if t:
+                segments.append({"text": t, "bold": False})
+        elif child.name in ("strong", "b"):
+            t = normalize_quotes(re.sub(r"\s+", " ", child.get_text()))
+            if t:
+                segments.append({"text": t, "bold": True})
+        else:
+            segments.extend(parse_segments(child))
+    return segments
+
+
+def merge_segments(segments: list[dict]) -> list[dict]:
+    """Merge consecutive runs with the same bold flag."""
+    if not segments:
+        return []
+    merged = [dict(segments[0])]
+    for seg in segments[1:]:
+        if seg["bold"] == merged[-1]["bold"]:
+            merged[-1]["text"] += seg["text"]
+        else:
+            merged.append(dict(seg))
+    if merged:
+        merged[0]["text"] = merged[0]["text"].lstrip()
+        merged[-1]["text"] = merged[-1]["text"].rstrip()
+    return [s for s in merged if s["text"].strip()]
+
+
+def extract_body_paragraphs(content_html: str, source_footnote: str = "") -> list[list[dict]]:
+    """
+    Extract body paragraphs from HTML, skipping centered title paragraphs.
+    Strips source/footnote text from the beginning of the first body paragraph
+    and reporter credits from the end.
+    """
+    if not content_html:
+        return []
+
+    soup = BeautifulSoup(content_html, "lxml")
+    body_paragraphs: list[list[dict]] = []
+    found_body = False
+
+    for p in soup.find_all("p"):
+        classes = p.get("class", [])
+        is_centered = any("center" in c.lower() for c in classes)
+        text = re.sub(r"\s+", " ", p.get_text(strip=False)).strip()
+        if not text:
+            continue
+        if is_centered and not found_body:
+            continue
+        found_body = True
+
+        segments = merge_segments(parse_segments(p))
+        if not segments:
+            continue
+
+        if not body_paragraphs and source_footnote:
+            first_text = segments[0]["text"]
+            if first_text.startswith(source_footnote):
+                segments[0]["text"] = first_text[len(source_footnote):].lstrip()
+                if not segments[0]["text"]:
+                    segments.pop(0)
+                if not segments:
+                    continue
+
+        body_paragraphs.append(segments)
+
+    if body_paragraphs:
+        last_seg = body_paragraphs[-1][-1]
+        cleaned = RE_REPORTER.sub("", last_seg["text"]).rstrip()
+        if cleaned:
+            last_seg["text"] = cleaned
+        else:
+            body_paragraphs[-1].pop()
+            if not body_paragraphs[-1]:
+                body_paragraphs.pop()
+
+    return body_paragraphs
+
+
+def extract_article_titles(content_html: str) -> list[str]:
+    """Extract centered title lines from HTML."""
+    if not content_html:
+        return []
+    soup = BeautifulSoup(content_html, "lxml")
+    title_lines: list[str] = []
+    for p in soup.find_all("p"):
+        classes = p.get("class", [])
+        is_centered = any("center" in c.lower() for c in classes)
+        if not is_centered:
+            if title_lines:
+                break
+            continue
+        text = p.get_text(strip=True)
+        if text:
+            title_lines.append(text)
+    return title_lines
+
+
+class BaseScraper:
+    """Interface that every source-specific scraper must implement."""
+
+    source_type: str = ""
+    display_name: str = ""
+
+    HEADERS = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+
+    def fetch_article_list(
+        self, start_date: date, end_date: date, **kwargs
+    ) -> list[Article]:
+        raise NotImplementedError
+
+    def fetch_article_detail(self, article: Article) -> Article:
+        """Populate body_paragraphs, footnote, title_lines on the article."""
+        raise NotImplementedError

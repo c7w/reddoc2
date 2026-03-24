@@ -1,0 +1,6 @@
+python-docx
+requests
+beautifulsoup4
+lxml
+PyYAML
+flask

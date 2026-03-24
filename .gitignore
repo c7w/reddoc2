@@ -1,0 +1,7 @@
+output/
+storage/
+web_config.json
+__pycache__/
+*.pyc
+.DS_Store
+*.egg-info/
