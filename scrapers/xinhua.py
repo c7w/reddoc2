@@ -1,7 +1,9 @@
 """
-Scraper for 新华社 / 新华网 (xinhuanet.com).
+Scraper for 新华社 / 新华网 (news.cn).
 
-Articles from Xinhua typically start with "新华社[地点]xx年xx月xx日电".
+The primary domain is now news.cn (xinhuanet.com redirects there).
+Article URLs: https://www.news.cn/{section}/YYYYMMDD/{hash}/c.html
+
 Footnote format: 新华社北京2026年3月5日电。
 """
 import re
@@ -14,14 +16,23 @@ from .base import (
     Article,
     extract_article_titles,
     extract_body_paragraphs,
-    normalize_quotes,
 )
 
-# Pattern: 新华社XX xx年xx月xx日电 or 新华社XX xx月xx日电
+# Match date in news.cn URL: /YYYYMMDD/
+RE_URL_DATE = re.compile(r"/(\d{4})(\d{2})(\d{2})/[0-9a-f]+/c\.html")
+
+# Xinhua source line — may or may not include 年
 RE_XINHUA_SOURCE = re.compile(
     r"((?:新华社|人民日报|光明日报|中新社|中央广播电视总台)"
-    r".{0,10}?\d{1,4}年?\d{1,2}月\d{1,2}日电)"
+    r"(.{0,10}?)(\d{1,4}年)?(\d{1,2})月(\d{1,2})日电)"
 )
+
+# Sections to scrape from the homepage / sub-pages
+SCRAPE_URLS = [
+    "https://www.news.cn/",
+    "https://www.news.cn/politics/leaders/xijinping/index.htm",
+    "https://www.news.cn/politics/xxjxs/index.htm",
+]
 
 
 class XinhuaScraper(BaseScraper):
@@ -31,23 +42,15 @@ class XinhuaScraper(BaseScraper):
     def fetch_article_list(
         self, start_date: date, end_date: date, **kwargs
     ) -> list[Article]:
-        """
-        Fetch recent articles from xinhuanet.com homepage.
-        Xinhua doesn't have a clean date-range API, so we scrape the main
-        news listing pages and filter by date.
-        """
         articles: list[Article] = []
-        urls_to_try = [
-            "https://www.xinhuanet.com/politics/leaders/xjp/index.htm",
-            "https://www.xinhuanet.com/home.htm",
-        ]
-
         seen_urls: set[str] = set()
 
-        for page_url in urls_to_try:
+        for page_url in SCRAPE_URLS:
             try:
                 resp = requests.get(page_url, headers=self.HEADERS, timeout=15)
                 resp.encoding = "utf-8"
+                if resp.status_code != 200:
+                    continue
                 soup = BeautifulSoup(resp.text, "lxml")
 
                 for a_tag in soup.find_all("a", href=True):
@@ -56,24 +59,23 @@ class XinhuaScraper(BaseScraper):
                         if href.startswith("//"):
                             href = "https:" + href
                         elif href.startswith("/"):
-                            href = "https://www.xinhuanet.com" + href
+                            href = "https://www.news.cn" + href
                         else:
                             continue
 
                     if href in seen_urls:
                         continue
 
-                    # xinhuanet article URLs contain date: /2026-03/05/c_...
-                    date_match = re.search(r"/(\d{4})-(\d{2})/(\d{2})/", href)
-                    if not date_match:
+                    m = RE_URL_DATE.search(href)
+                    if not m:
                         continue
 
-                    art_date = date(
-                        int(date_match.group(1)),
-                        int(date_match.group(2)),
-                        int(date_match.group(3)),
-                    )
+                    art_date = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
                     if not (start_date <= art_date <= end_date):
+                        continue
+
+                    # Skip non-article links (photos, videos, etc.)
+                    if "/photo/" in href or "/video/" in href:
                         continue
 
                     title = a_tag.get_text(strip=True)
@@ -97,7 +99,6 @@ class XinhuaScraper(BaseScraper):
         return articles
 
     def fetch_article_detail(self, article: Article) -> Article:
-        """Fetch full article HTML and extract body, footnote, titles."""
         if not article.url:
             return article
 
@@ -111,11 +112,12 @@ class XinhuaScraper(BaseScraper):
 
         soup = BeautifulSoup(html, "lxml")
 
-        # Try to find article content container
         content_div = (
-            soup.find("div", id="detail")
-            or soup.find("div", class_="article")
+            soup.find("span", id="detailContent")
+            or soup.find("div", id="detail")
+            or soup.find("div", class_="content")
             or soup.find("div", id="p-detail")
+            or soup.find("article")
         )
         if content_div is None:
             content_div = soup.find("body")
@@ -123,23 +125,25 @@ class XinhuaScraper(BaseScraper):
         content_html = str(content_div) if content_div else ""
         article.content_html = content_html
 
-        # Extract footnote (新华社...电)
-        article.footnote = self._extract_xinhua_footnote(content_html)
+        article.footnote = self._extract_xinhua_footnote(content_html, article.date)
+        article.source_label = article.footnote if article.footnote else "新华社"
 
-        # Extract titles
         article.title_lines = extract_article_titles(content_html)
         if not article.title_lines:
             article.title_lines = [article.title]
 
-        # Extract body
         article.body_paragraphs = extract_body_paragraphs(
             content_html, source_footnote=article.footnote
         )
 
         return article
 
-    @staticmethod
-    def _extract_xinhua_footnote(content_html: str) -> str:
+    def _extract_xinhua_footnote(self, content_html: str, article_date: date | None = None) -> str:
+        """
+        Extract "新华社XX X月X日电" from article body.
+        Per requirements, the footnote must include the year.
+        If the original text omits the year, we add it from article_date.
+        """
         if not content_html:
             return ""
         soup = BeautifulSoup(content_html, "lxml")
@@ -147,16 +151,27 @@ class XinhuaScraper(BaseScraper):
             text = p.get_text(strip=True)
             if not text:
                 continue
-            # Skip title-only paragraphs
+            # Skip image captions (楷体 styled)
+            style = p.find("span", style=True)
+            if style and "楷体" in (style.get("style") or ""):
+                continue
             strong_tags = p.find_all("strong")
             if strong_tags and all(
-                child.name in ("strong", "b")
+                child.name in ("strong", "b", "span")
                 or (isinstance(child, str) and not child.strip())
                 for child in p.children
             ):
                 continue
             match = RE_XINHUA_SOURCE.search(text)
             if match:
-                return match.group(1)
+                full = match.group(1)
+                has_year = match.group(3)
+                if not has_year and article_date:
+                    # Insert year before the month
+                    month = match.group(4)
+                    insert_pos = full.find(f"{month}月")
+                    if insert_pos >= 0:
+                        full = full[:insert_pos] + f"{article_date.year}年" + full[insert_pos:]
+                return full
             break
         return ""

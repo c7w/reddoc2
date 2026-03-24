@@ -1,8 +1,14 @@
 """
 Scraper for 《求是》杂志 / 求是网 (qstheory.cn).
 
-Footnote format: 来源：《求是》2026年第1期。
-If the article has "这是习近平总书记…的讲话", that's added as extra footnote.
+Site structure:
+  Catalog  → https://www.qstheory.cn/qs/mulu.htm
+  Year     → e.g. /20251231/{hash}/c.html  (lists issues for 2026)
+  Issue    → e.g. /20260314/{hash}/c.html  (lists articles for issue 6)
+  Article  → e.g. /20260314/{hash}/c.html  (individual article)
+
+Footnote format: 来源：《求是》2026年第6期。
+Extra footnote: 这是习近平总书记…的讲话的一部分。
 """
 import re
 import requests
@@ -17,6 +23,9 @@ from .base import (
     extract_body_paragraphs,
 )
 
+RE_ISSUE_LABEL = re.compile(r"《求是》(\d{4})年第(\d+)期")
+RE_URL_DATE = re.compile(r"/(\d{4})(\d{2})(\d{2})/")
+
 
 class QiushiScraper(BaseScraper):
     source_type = "qiushi"
@@ -27,11 +36,9 @@ class QiushiScraper(BaseScraper):
     def fetch_article_list(
         self, start_date: date, end_date: date, **kwargs
     ) -> list[Article]:
-        """
-        Fetch articles from the Qiushi magazine catalog page.
-        The catalog lists issues with links to individual articles.
-        """
         articles: list[Article] = []
+
+        # Step 1: Fetch catalog page → get year links
         try:
             resp = requests.get(self.CATALOG_URL, headers=self.HEADERS, timeout=15)
             resp.encoding = "utf-8"
@@ -40,78 +47,99 @@ class QiushiScraper(BaseScraper):
             print(f"  [ERROR] Failed to fetch Qiushi catalog: {e}")
             return articles
 
-        # Find issue links — they usually contain year and issue number
-        issue_links: list[tuple[str, str]] = []
+        year_links: list[tuple[str, str]] = []
         for a_tag in soup.find_all("a", href=True):
             text = a_tag.get_text(strip=True)
-            # Match patterns like "2026年第3期" or links to specific issues
-            issue_match = re.search(r"(\d{4})年第(\d+)期", text)
-            if issue_match:
-                year = int(issue_match.group(1))
-                issue_num = issue_match.group(2)
-                href = a_tag["href"]
-                if not href.startswith("http"):
-                    href = urljoin(self.CATALOG_URL, href)
-                issue_links.append((href, f"{year}年第{issue_num}期"))
+            href = urljoin(self.CATALOG_URL, a_tag["href"])
+            # Look for year links like "2026年", "2025年"
+            year_match = re.match(r"(\d{4})年$", text)
+            if year_match:
+                year = int(year_match.group(1))
+                if year >= start_date.year and year <= end_date.year:
+                    year_links.append((href, text))
 
-        for issue_url, issue_label in issue_links:
+        # Step 2: For each year, fetch issue list
+        for year_url, year_text in year_links:
             try:
-                issue_arts = self._fetch_issue(
-                    issue_url, issue_label, start_date, end_date
-                )
-                articles.extend(issue_arts)
+                resp = requests.get(year_url, headers=self.HEADERS, timeout=15)
+                resp.encoding = "utf-8"
+                soup = BeautifulSoup(resp.text, "lxml")
             except Exception as e:
-                print(f"  [WARN] Failed to fetch Qiushi issue {issue_label}: {e}")
+                print(f"  [WARN] Failed to fetch Qiushi year {year_text}: {e}")
+                continue
+
+            for a_tag in soup.find_all("a", href=True):
+                text = a_tag.get_text(strip=True)
+                href = urljoin(year_url, a_tag["href"])
+                m = RE_ISSUE_LABEL.search(text)
+                if not m:
+                    continue
+                issue_year = int(m.group(1))
+                issue_num = m.group(2)
+                issue_label = f"《求是》{issue_year}年第{issue_num}期"
+
+                # Step 3: Fetch articles from this issue
+                try:
+                    issue_arts = self._fetch_issue_articles(
+                        href, issue_label, start_date, end_date
+                    )
+                    articles.extend(issue_arts)
+                except Exception as e:
+                    print(f"  [WARN] Failed to fetch issue {issue_label}: {e}")
 
         articles.sort(key=lambda a: a.date)
         return articles
 
-    def _fetch_issue(
+    def _fetch_issue_articles(
         self,
         issue_url: str,
         issue_label: str,
         start_date: date,
         end_date: date,
     ) -> list[Article]:
-        """Fetch articles from a single Qiushi issue page."""
         resp = requests.get(issue_url, headers=self.HEADERS, timeout=15)
         resp.encoding = "utf-8"
         soup = BeautifulSoup(resp.text, "lxml")
 
         articles: list[Article] = []
+        seen: set[str] = set()
+
         for a_tag in soup.find_all("a", href=True):
-            href = a_tag["href"]
+            href = urljoin(issue_url, a_tag["href"])
             title = a_tag.get_text(strip=True)
             if not title or len(title) < 4:
                 continue
-            if not href.startswith("http"):
-                href = urljoin(issue_url, href)
+            if href in seen:
+                continue
             if "qstheory.cn" not in href:
                 continue
-            # Try to extract date from URL path segments
-            date_match = re.search(r"/(\d{4})-(\d{2})/(\d{2})/", href)
-            if date_match:
-                art_date = date(
-                    int(date_match.group(1)),
-                    int(date_match.group(2)),
-                    int(date_match.group(3)),
-                )
+            # Skip navigation / non-article links
+            if href == issue_url:
+                continue
+            if "sitemap" in href or "qssyggw" in href:
+                continue
+
+            seen.add(href)
+
+            # Extract date from URL
+            dm = RE_URL_DATE.search(href)
+            if dm:
+                art_date = date(int(dm.group(1)), int(dm.group(2)), int(dm.group(3)))
             else:
                 art_date = start_date
 
             if not (start_date <= art_date <= end_date):
                 continue
 
-            source_label = f"《求是》{issue_label}"
             articles.append(
                 Article(
                     title=title,
                     source_type=self.source_type,
-                    source_label=source_label,
+                    source_label=issue_label,
                     url=href,
                     date=art_date,
                     date_str=art_date.isoformat(),
-                    footnote=f"来源：{source_label}。",
+                    footnote=f"来源：{issue_label}。",
                 )
             )
 
@@ -134,6 +162,7 @@ class QiushiScraper(BaseScraper):
             soup.find("div", class_="highlight")
             or soup.find("div", class_="article")
             or soup.find("div", id="content")
+            or soup.find("div", class_="content")
         )
         if content_div is None:
             content_div = soup.find("body")
@@ -146,8 +175,6 @@ class QiushiScraper(BaseScraper):
             article.title_lines = [article.title]
 
         article.body_paragraphs = extract_body_paragraphs(content_html)
-
-        # Extract extra footnote (※这是习近平总书记...)
         article.extra_footnote = self._extract_extra_footnote(content_html)
 
         return article
