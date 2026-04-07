@@ -114,11 +114,38 @@ def merge_segments(segments: list[dict]) -> list[dict]:
     return [s for s in merged if s["text"].strip()]
 
 
+def _is_centered(tag) -> bool:
+    """Check if an HTML element is centered via class, style, align attr, or parent."""
+    classes = tag.get("class", [])
+    if any("center" in c.lower() for c in classes):
+        return True
+    style = (tag.get("style") or "").replace(" ", "").lower()
+    if "text-align:center" in style:
+        return True
+    if tag.get("align", "").lower() == "center":
+        return True
+    parent = tag.parent
+    if parent and parent.name == "center":
+        return True
+    return False
+
+
+def _is_title_block(tag) -> bool:
+    """Check if a <p> looks like a title: centered, or all-bold/all-strong."""
+    if _is_centered(tag):
+        return True
+    children = [c for c in tag.children if not (isinstance(c, str) and not c.strip())]
+    if children and all(getattr(c, "name", None) in ("strong", "b") for c in children):
+        text = tag.get_text(strip=True)
+        if len(text) < 80:
+            return True
+    return False
+
+
 def extract_body_paragraphs(content_html: str, source_footnote: str = "") -> list[list[dict]]:
     """
-    Extract body paragraphs from HTML, skipping centered title paragraphs.
-    Strips source/footnote text from the beginning of the first body paragraph
-    and reporter credits from the end.
+    Extract body paragraphs from HTML, skipping centered title paragraphs
+    at the top. Preserves centered sub-headings within the body.
     """
     if not content_html:
         return []
@@ -128,12 +155,11 @@ def extract_body_paragraphs(content_html: str, source_footnote: str = "") -> lis
     found_body = False
 
     for p in soup.find_all("p"):
-        classes = p.get("class", [])
-        is_centered = any("center" in c.lower() for c in classes)
         text = re.sub(r"\s+", " ", p.get_text(strip=False)).strip()
         if not text:
             continue
-        if is_centered and not found_body:
+        centered = _is_centered(p)
+        if not found_body and _is_title_block(p):
             continue
         found_body = True
 
@@ -150,6 +176,9 @@ def extract_body_paragraphs(content_html: str, source_footnote: str = "") -> lis
                 if not segments:
                     continue
 
+        if centered:
+            for seg in segments:
+                seg["centered"] = True
         body_paragraphs.append(segments)
 
     if body_paragraphs:
@@ -166,21 +195,28 @@ def extract_body_paragraphs(content_html: str, source_footnote: str = "") -> lis
 
 
 def extract_article_titles(content_html: str) -> list[str]:
-    """Extract centered title lines from HTML."""
+    """Extract centered / heading title lines from article HTML."""
     if not content_html:
         return []
     soup = BeautifulSoup(content_html, "lxml")
+
+    # Strategy 1: look for <h1>, <h2>, <h3> inside the content
+    for tag_name in ["h1", "h2", "h3"]:
+        for h in soup.find_all(tag_name):
+            text = h.get_text(strip=True)
+            if text and len(text) > 3:
+                return [text]
+
+    # Strategy 2: collect leading centered <p> blocks
     title_lines: list[str] = []
     for p in soup.find_all("p"):
-        classes = p.get("class", [])
-        is_centered = any("center" in c.lower() for c in classes)
-        if not is_centered:
+        if _is_title_block(p):
+            text = p.get_text(strip=True)
+            if text:
+                title_lines.append(text)
+        else:
             if title_lines:
                 break
-            continue
-        text = p.get_text(strip=True)
-        if text:
-            title_lines.append(text)
     return title_lines
 
 

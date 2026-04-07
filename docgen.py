@@ -347,42 +347,52 @@ def generate_document(collection: Collection, output_path: str):
     print(f"\nDocument saved to: {output_path}")
 
 
+def _replace_para_text_preserving_format(paragraph, new_text: str):
+    """Replace all text in a paragraph while keeping the first run's formatting."""
+    runs = paragraph.runs
+    if not runs:
+        paragraph.add_run(new_text)
+        return
+    # Copy rPr from the first non-empty run (or first run)
+    ref_run = runs[0]
+    for r in runs:
+        if r.text.strip():
+            ref_run = r
+            break
+    ref_rpr = copy.deepcopy(ref_run._element.find(qn("w:rPr")))
+
+    _clear_paragraph_content(paragraph)
+    new_run = paragraph.add_run(new_text)
+    if ref_rpr is not None:
+        new_run._element.insert(0, ref_rpr)
+
+
 def _update_cover(doc, collection: Collection):
     """
-    Update the cover page:
-    - Para 0: title → "学习参考资料"
-    - Para 1: period → "2026年第3期（总第369期）"
-    - Para 3: editor line → "党委宣传部 编印  date"
-    - Insert abstract after para 3 if provided
+    Update the cover page, preserving template run formatting (fonts/sizes).
+    Template structure:
+      Para 0: "学习参考资料·第一议题"  Heading 2, 华文中宋 26pt, CENTER
+      Para 1: "（2026年第4期 总第109期）"  Normal, bold, CENTER
+      Para 2: (empty tab)
+      Para 3: "党委宣传部 编 ... 日期"  Normal, 14pt bold
+      Para 4: "———..." divider  toc 1
     """
-    # Para 0: main title
-    p0 = doc.paragraphs[0]
-    _clear_paragraph_content(p0)
-    run0 = p0.add_run("学习参考资料")
-    # Keep the Heading 2 style formatting from template
+    # Para 0: main title — preserve 华文中宋 26pt from template
+    _replace_para_text_preserving_format(doc.paragraphs[0], "学习参考资料")
 
-    # Para 1: period
-    p1 = doc.paragraphs[1]
-    _clear_paragraph_content(p1)
+    # Para 1: period — preserve bold + CENTER from template
     period_text = collection.period_display
     if not period_text:
         period_text = f"{collection.year}年"
-    run1 = p1.add_run(period_text)
-    run1.font.bold = True
+    _replace_para_text_preserving_format(doc.paragraphs[1], period_text)
 
-    # Para 3: editor + date
-    p3 = doc.paragraphs[3]
-    _clear_paragraph_content(p3)
+    # Para 3: editor + date — preserve 14pt bold from template
     date_str = (
         f"{collection.pub_date.year} 年 "
         f"{collection.pub_date.month}月{collection.pub_date.day}日"
     )
-    run_ed = p3.add_run("党委宣传部  编印")
-    set_run_font(run_ed, size=Pt(14), bold=True)
-    run_sp = p3.add_run("                       ")
-    run_sp.font.bold = True
-    run_dt = p3.add_run(date_str)
-    set_run_font(run_dt, size=Pt(14), bold=True)
+    editor_date_text = f"党委宣传部  编印                       {date_str}"
+    _replace_para_text_preserving_format(doc.paragraphs[3], editor_date_text)
 
     # Insert thematic title + abstract AFTER the divider line (para 4)
     # Template: [0]title [1]period [2]empty [3]editor [4]divider [5]empty [6]"目 录"
@@ -683,9 +693,16 @@ def _replace_articles(doc, collection: Collection):
 
             # Body paragraphs
             for para_data in body_paragraphs:
+                is_centered = False
+                if isinstance(para_data, list) and para_data:
+                    is_centered = para_data[0].get("centered", False)
+
                 body_para = _insert_paragraph_after(doc, last_inserted, "Normal")
-                body_para.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-                body_para.paragraph_format.first_line_indent = BODY_FIRST_INDENT
+                if is_centered:
+                    body_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                else:
+                    body_para.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+                    body_para.paragraph_format.first_line_indent = BODY_FIRST_INDENT
 
                 if isinstance(para_data, str):
                     run = body_para.add_run(para_data)
