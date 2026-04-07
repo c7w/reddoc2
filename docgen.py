@@ -5,18 +5,24 @@ Opens the reference .docx template, preserves all formatting, and replaces
 variable content: cover info, TOC, articles grouped by category with section
 breaks, footnotes, and last-page metadata.
 
-Template structure (from 送审稿, to be adapted):
-  Para  0: "学习参考资料·第一议题"     (Heading 2)   → REPLACE title
-  Para  1: period text                 (Normal)      → REPLACE period
-  Para  2: (empty)                     (Normal)      → keep
-  Para  3: "党委宣传部 编 ... 日期"    (Normal)      → REPLACE
-  Para  4: "———————..."                (toc 1)       → keep
-  Para  5: (empty)                     (toc 1)       → keep
-  Para  6: "目  录"                    (toc 1)       → keep
-  Para  7-12: TOC entries              (toc 1)       → REPLACE
-  Para 13: (empty) [SECTION BREAK]     (toc 1)       → keep
-  Para 14+: Articles                                 → REPLACE
-  Last section: trailing + last page table           → update table
+Formatting is matched by extracting reference rPr/pPr XML fragments from
+the template's own paragraphs and cloning them for new content.
+
+Template structure:
+  Para  0: "学习参考资料"             (Heading 2, 华文中宋 26pt, CENTER)
+  Para  1: "（2026年第4期 总第109期）" (Normal, bold, CENTER)
+  Para  2: (empty tab)               (Normal)
+  Para  3: "党委宣传部 编 ... 日期"   (Normal, 14pt bold)
+  Para  4: "———————..."              (toc 1, line-spacing 1.0)
+  Para  5: (empty)                   (toc 1, CENTER)
+  Para  6: "目  录"                  (toc 1, CENTER, 16pt, space-before/after)
+  Para  7-12: TOC entries            (toc 1, with HYPERLINK/PAGEREF fields)
+  Para 13: (empty) [SECTION BREAK]   (toc 1)
+  Para 14: (empty)                   (Normal Web)
+  Para 15: Article 1 title           (标题11, 黑体 15pt, CENTER)
+  Para 16+: Article 1 body           (Normal, JUSTIFY, indent 2chars, 宋体)
+  ...
+  Last section: trailing + last page table
 """
 import copy
 import re
@@ -36,14 +42,6 @@ from scrapers.base import Article
 TEMPLATE_PATH = Path(__file__).parent / "template.docx"
 
 TOC_TAB_POS = 7483
-
-FONT_TOC_EA = "宋体"
-FONT_TOC_LATIN = "Times New Roman Regular"
-FONT_ARTICLE_TITLE = "黑体"
-FONT_BODY_EA = "宋体"
-FONT_BODY_LATIN = "Times New Roman"
-SIZE_ARTICLE_TITLE = Pt(15)
-BODY_FIRST_INDENT = Cm(0.85)
 
 TITLE_MAX_DISPLAY_WIDTH = 25
 _TITLE_BREAK_CHARS = set("，、；：。！？——…—")
@@ -91,24 +89,52 @@ def smart_split_title(title: str, max_width: float = TITLE_MAX_DISPLAY_WIDTH) ->
     return [first] + smart_split_title(rest, max_width)
 
 
-# ─── Run / font helpers ─────────────────────────────
+# ─── Template formatting references ─────────────────
+# These are extracted from the template at generation time and cloned
+# into every new paragraph/run to ensure exact formatting match.
 
-def set_run_font(run, ea_font=None, latin_font=None, size=None, bold=None):
-    if size:
-        run.font.size = size
-    if bold is not None:
-        run.font.bold = bold
-    rpr = run._element.get_or_add_rPr()
-    if ea_font or latin_font:
-        rfonts = rpr.find(qn("w:rFonts"))
-        if rfonts is None:
-            rfonts = parse_xml(f'<w:rFonts {nsdecls("w")}/>')
-            rpr.insert(0, rfonts)
-        if ea_font:
-            rfonts.set(qn("w:eastAsia"), ea_font)
-        if latin_font:
-            rfonts.set(qn("w:ascii"), latin_font)
-            rfonts.set(qn("w:hAnsi"), latin_font)
+class _TemplateRefs:
+    """Holds deep-copied XML fragments from the template."""
+    toc_entry_ppr: etree._Element = None     # pPr from a TOC entry (para 7)
+    toc_entry_rpr: etree._Element = None     # rPr from a TOC entry run
+    article_title_rpr: etree._Element = None  # rPr from an article title run (para 15 run[1])
+    body_ppr: etree._Element = None           # pPr from a body paragraph (para 16)
+    body_rpr: etree._Element = None           # rPr from a body paragraph run
+
+
+def _extract_template_refs(doc) -> _TemplateRefs:
+    """Extract reference formatting from the template before any modifications."""
+    refs = _TemplateRefs()
+
+    # TOC entry (para 7) — pPr with tabs, rPr
+    p7 = doc.paragraphs[7]
+    ppr7 = p7._element.find(qn("w:pPr"))
+    if ppr7 is not None:
+        refs.toc_entry_ppr = copy.deepcopy(ppr7)
+    for run in p7.runs:
+        rpr = run._element.find(qn("w:rPr"))
+        if rpr is not None:
+            refs.toc_entry_rpr = copy.deepcopy(rpr)
+            break
+
+    # Article title (para 15, run[1] which has the 黑体 font)
+    p15 = doc.paragraphs[15]
+    if len(p15.runs) > 1:
+        rpr15 = p15.runs[1]._element.find(qn("w:rPr"))
+        if rpr15 is not None:
+            refs.article_title_rpr = copy.deepcopy(rpr15)
+
+    # Body paragraph (para 16) — pPr with indent + justify
+    p16 = doc.paragraphs[16]
+    ppr16 = p16._element.find(qn("w:pPr"))
+    if ppr16 is not None:
+        refs.body_ppr = copy.deepcopy(ppr16)
+    if p16.runs:
+        rpr16 = p16.runs[0]._element.find(qn("w:rPr"))
+        if rpr16 is not None:
+            refs.body_rpr = copy.deepcopy(rpr16)
+
+    return refs
 
 
 # ─── XML-level paragraph operations ─────────────────
@@ -138,6 +164,57 @@ def _clear_paragraph_content(paragraph):
             p.remove(child)
 
 
+def _replace_para_text_preserving_format(paragraph, new_text: str):
+    """Replace all text in a paragraph while keeping the first run's formatting."""
+    runs = paragraph.runs
+    if not runs:
+        paragraph.add_run(new_text)
+        return
+    ref_run = runs[0]
+    for r in runs:
+        if r.text.strip():
+            ref_run = r
+            break
+    ref_rpr = copy.deepcopy(ref_run._element.find(qn("w:rPr")))
+    _clear_paragraph_content(paragraph)
+    new_run = paragraph.add_run(new_text)
+    if ref_rpr is not None:
+        new_run._element.insert(0, ref_rpr)
+
+
+def _make_body_para(doc, refs: _TemplateRefs, ref_paragraph):
+    """Create a new body paragraph with exact template pPr (indent + justify)."""
+    para = _insert_paragraph_after(doc, ref_paragraph)
+    if refs.body_ppr is not None:
+        ppr_copy = copy.deepcopy(refs.body_ppr)
+        # Remove any rPr inside pPr (that's paragraph-level default, we set it per-run)
+        for child_rpr in ppr_copy.findall(qn("w:rPr")):
+            ppr_copy.remove(child_rpr)
+        para._element.insert(0, ppr_copy)
+    return para
+
+
+def _add_body_run(para, text: str, refs: _TemplateRefs, bold=None):
+    """Add a run with exact template body rPr."""
+    run = para.add_run(text)
+    if refs.body_rpr is not None:
+        rpr_copy = copy.deepcopy(refs.body_rpr)
+        if bold:
+            b_el = rpr_copy.find(qn("w:b"))
+            if b_el is None:
+                b_el = etree.SubElement(rpr_copy, qn("w:b"))
+        run._element.insert(0, rpr_copy)
+    return run
+
+
+def _add_title_run(para, text: str, refs: _TemplateRefs):
+    """Add a run with exact template article title rPr (黑体 15pt)."""
+    run = para.add_run(text)
+    if refs.article_title_rpr is not None:
+        run._element.insert(0, copy.deepcopy(refs.article_title_rpr))
+    return run
+
+
 # ─── Footnote handling ───────────────────────────────
 
 def _get_footnotes_part(doc):
@@ -148,10 +225,8 @@ def _get_footnotes_part(doc):
 
 
 def _add_footnote_to_paragraph(paragraph, footnote_text, doc):
-    """Add a footnote to the end of a paragraph (template style IDs "14" / "7")."""
     if not footnote_text:
         return
-
     footnotes_part = _get_footnotes_part(doc)
     if footnotes_part is None:
         print("  [WARN] No footnotes part in template")
@@ -257,14 +332,18 @@ def _update_last_page_table(doc, collection: Collection):
 
 # ─── TOC helpers ─────────────────────────────────────
 
-def _make_toc_rpr_xml():
+def _make_toc_rpr(refs: _TemplateRefs) -> etree._Element:
+    """Clone exact TOC entry rPr from template."""
+    if refs.toc_entry_rpr is not None:
+        return copy.deepcopy(refs.toc_entry_rpr)
+    # Fallback
     rpr = etree.Element(qn("w:rPr"))
     rfonts = etree.SubElement(rpr, qn("w:rFonts"))
     rfonts.set(qn("w:hint"), "default")
-    rfonts.set(qn("w:ascii"), FONT_TOC_LATIN)
-    rfonts.set(qn("w:hAnsi"), FONT_TOC_LATIN)
-    rfonts.set(qn("w:eastAsia"), FONT_TOC_EA)
-    rfonts.set(qn("w:cs"), FONT_TOC_LATIN)
+    rfonts.set(qn("w:ascii"), "Times New Roman Regular")
+    rfonts.set(qn("w:hAnsi"), "Times New Roman Regular")
+    rfonts.set(qn("w:eastAsia"), "\u5b8b\u4f53")
+    rfonts.set(qn("w:cs"), "Times New Roman Regular")
     b = etree.SubElement(rpr, qn("w:b"))
     b.set(qn("w:val"), "0")
     bcs = etree.SubElement(rpr, qn("w:bCs"))
@@ -272,36 +351,17 @@ def _make_toc_rpr_xml():
     return rpr
 
 
-def _make_toc_category_rpr_xml():
-    """Run properties for category header lines in the TOC — bold."""
-    rpr = etree.Element(qn("w:rPr"))
-    rfonts = etree.SubElement(rpr, qn("w:rFonts"))
-    rfonts.set(qn("w:hint"), "default")
-    rfonts.set(qn("w:ascii"), FONT_TOC_LATIN)
-    rfonts.set(qn("w:hAnsi"), FONT_TOC_LATIN)
-    rfonts.set(qn("w:eastAsia"), FONT_TOC_EA)
-    rfonts.set(qn("w:cs"), FONT_TOC_LATIN)
-    return rpr
-
-
 # ─── Section break / header helpers ──────────────────
 
 def _add_section_break_after(doc, ref_paragraph, header_text: str = ""):
-    """
-    Insert a section break (next page) after ref_paragraph.
-    If header_text is given, set the new section's header to that text.
-    Returns the paragraph that contains the section break.
-    """
     break_para = _insert_paragraph_after(doc, ref_paragraph)
     p_el = break_para._element
     ppr = p_el.get_or_add_pPr()
-
     sect_pr = etree.SubElement(ppr, qn("w:sectPr"))
 
-    # Page size B5 and margins (matching template)
     pg_sz = etree.SubElement(sect_pr, qn("w:pgSz"))
-    pg_sz.set(qn("w:w"), "10319")  # B5 width in twips
-    pg_sz.set(qn("w:h"), "14571")  # B5 height in twips
+    pg_sz.set(qn("w:w"), "10319")
+    pg_sz.set(qn("w:h"), "14571")
     pg_mar = etree.SubElement(sect_pr, qn("w:pgMar"))
     pg_mar.set(qn("w:top"), "1440")
     pg_mar.set(qn("w:right"), "1417")
@@ -311,7 +371,6 @@ def _add_section_break_after(doc, ref_paragraph, header_text: str = ""):
     pg_mar.set(qn("w:footer"), "992")
     pg_mar.set(qn("w:gutter"), "0")
 
-    # Header reference — we'll set the header text via the document's sections later
     if header_text:
         hdr_ref = etree.SubElement(sect_pr, qn("w:headerReference"))
         hdr_ref.set(qn("w:type"), "default")
@@ -327,66 +386,42 @@ def generate_document(collection: Collection, output_path: str):
     print(f"Using template: {template_path}")
     doc = Document(template_path)
 
+    # Extract reference formatting BEFORE any modifications
+    refs = _extract_template_refs(doc)
+
     # 1. Update cover
-    _update_cover(doc, collection)
+    _update_cover(doc, collection, refs)
 
     # 2. Replace TOC
-    _replace_toc_entries(doc, collection)
+    _replace_toc_entries(doc, collection, refs)
 
     # 3. Clear old footnotes
     _clear_old_footnotes(doc)
 
     # 4. Replace article content (with category sections)
-    _replace_articles(doc, collection)
+    _replace_articles(doc, collection, refs)
 
     # 5. Update last page table
     _update_last_page_table(doc, collection)
 
-    # Save
     doc.save(output_path)
     print(f"\nDocument saved to: {output_path}")
 
 
-def _replace_para_text_preserving_format(paragraph, new_text: str):
-    """Replace all text in a paragraph while keeping the first run's formatting."""
-    runs = paragraph.runs
-    if not runs:
-        paragraph.add_run(new_text)
-        return
-    # Copy rPr from the first non-empty run (or first run)
-    ref_run = runs[0]
-    for r in runs:
-        if r.text.strip():
-            ref_run = r
-            break
-    ref_rpr = copy.deepcopy(ref_run._element.find(qn("w:rPr")))
-
-    _clear_paragraph_content(paragraph)
-    new_run = paragraph.add_run(new_text)
-    if ref_rpr is not None:
-        new_run._element.insert(0, ref_rpr)
-
-
-def _update_cover(doc, collection: Collection):
+def _update_cover(doc, collection: Collection, refs: _TemplateRefs):
     """
-    Update the cover page, preserving template run formatting (fonts/sizes).
-    Template structure:
-      Para 0: "学习参考资料·第一议题"  Heading 2, 华文中宋 26pt, CENTER
-      Para 1: "（2026年第4期 总第109期）"  Normal, bold, CENTER
-      Para 2: (empty tab)
-      Para 3: "党委宣传部 编 ... 日期"  Normal, 14pt bold
-      Para 4: "———..." divider  toc 1
+    Update cover page text, preserving template run formatting exactly.
     """
-    # Para 0: main title — preserve 华文中宋 26pt from template
+    # Para 0: title — preserve 华文中宋 26pt
     _replace_para_text_preserving_format(doc.paragraphs[0], "学习参考资料")
 
-    # Para 1: period — preserve bold + CENTER from template
+    # Para 1: period — preserve bold + CENTER
     period_text = collection.period_display
     if not period_text:
         period_text = f"{collection.year}年"
     _replace_para_text_preserving_format(doc.paragraphs[1], period_text)
 
-    # Para 3: editor + date — preserve 14pt bold from template
+    # Para 3: editor + date — preserve 14pt bold
     date_str = (
         f"{collection.pub_date.year} 年 "
         f"{collection.pub_date.month}月{collection.pub_date.day}日"
@@ -394,28 +429,29 @@ def _update_cover(doc, collection: Collection):
     editor_date_text = f"党委宣传部  编印                       {date_str}"
     _replace_para_text_preserving_format(doc.paragraphs[3], editor_date_text)
 
-    # Insert thematic title + abstract AFTER the divider line (para 4)
-    # Template: [0]title [1]period [2]empty [3]editor [4]divider [5]empty [6]"目 录"
+    # Insert thematic title + abstract AFTER the divider (para 4)
     if collection.title or collection.abstract:
-        divider_para = doc.paragraphs[4]  # the ——— divider line
+        divider_para = doc.paragraphs[4]
         insert_after = divider_para
 
         if collection.title:
-            # Empty line before title
             spacer = _insert_paragraph_after(doc, insert_after)
             insert_after = spacer
 
             title_para = _insert_paragraph_after(doc, insert_after)
             title_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
             run_t = title_para.add_run(collection.title)
-            set_run_font(run_t, ea_font="黑体", size=Pt(15), bold=True)
-            rpr = run_t._element.get_or_add_rPr()
-            u_el = etree.SubElement(rpr, qn("w:u"))
-            u_el.set(qn("w:val"), "single")
+            if refs.article_title_rpr is not None:
+                rpr_copy = copy.deepcopy(refs.article_title_rpr)
+                b_el = rpr_copy.find(qn("w:b"))
+                if b_el is None:
+                    etree.SubElement(rpr_copy, qn("w:b"))
+                u_el = etree.SubElement(rpr_copy, qn("w:u"))
+                u_el.set(qn("w:val"), "single")
+                run_t._element.insert(0, rpr_copy)
             insert_after = title_para
 
         if collection.abstract:
-            # Empty line before abstract body
             spacer = _insert_paragraph_after(doc, insert_after)
             insert_after = spacer
 
@@ -423,25 +459,19 @@ def _update_cover(doc, collection: Collection):
                 para_text = para_text.strip()
                 if not para_text:
                     continue
-                abs_para = _insert_paragraph_after(doc, insert_after, "Normal")
-                abs_para.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-                abs_para.paragraph_format.first_line_indent = BODY_FIRST_INDENT
-                run_abs = abs_para.add_run(para_text)
-                set_run_font(run_abs, ea_font=FONT_BODY_EA, latin_font=FONT_BODY_LATIN)
+                abs_para = _make_body_para(doc, refs, insert_after)
+                _add_body_run(abs_para, para_text, refs)
                 insert_after = abs_para
 
 
-def _replace_toc_entries(doc, collection: Collection):
-    """
-    Remove old TOC entries and insert new ones grouped by category.
-    """
+def _replace_toc_entries(doc, collection: Collection, refs: _TemplateRefs):
+    """Remove old TOC entries and insert new ones grouped by category."""
     toc_heading_idx = None
     for i, p in enumerate(doc.paragraphs):
         text = p.text.strip().replace(" ", "").replace("\u3000", "")
         if text == "目录":
             toc_heading_idx = i
             break
-
     if toc_heading_idx is None:
         toc_heading_idx = 6
 
@@ -462,15 +492,21 @@ def _replace_toc_entries(doc, collection: Collection):
 
     global_art_idx = 0
     for cat_idx, cat_group in enumerate(collection.categories):
-        # Category header line — bold, no dot leader, no page number
+        # Category header — bold, no dot leader, no page number
         cat_para = _insert_paragraph_after(doc, last_inserted, "toc 1")
         run_cat = cat_para.add_run(cat_group.name)
-        set_run_font(
-            run_cat,
-            ea_font=FONT_TOC_EA,
-            latin_font=FONT_TOC_LATIN,
-            bold=True,
-        )
+        # Use TOC rPr but set bold to true
+        if refs.toc_entry_rpr is not None:
+            rpr_copy = copy.deepcopy(refs.toc_entry_rpr)
+            b_el = rpr_copy.find(qn("w:b"))
+            if b_el is not None:
+                b_el.set(qn("w:val"), "1")
+            else:
+                etree.SubElement(rpr_copy, qn("w:b"))
+            bcs_el = rpr_copy.find(qn("w:bCs"))
+            if bcs_el is not None:
+                bcs_el.set(qn("w:val"), "1")
+            run_cat._element.insert(0, rpr_copy)
         last_inserted = cat_para
 
         # Article entries under this category
@@ -481,90 +517,74 @@ def _replace_toc_entries(doc, collection: Collection):
             new_para = _insert_paragraph_after(doc, last_inserted, "toc 1")
             p_el = new_para._element
 
-            ppr = p_el.get_or_add_pPr()
-            tabs = parse_xml(
-                f'<w:tabs {nsdecls("w")}>'
-                f'<w:tab w:val="right" w:leader="dot" w:pos="{TOC_TAB_POS}"/>'
-                f'<w:tab w:val="clear" w:pos="7587"/>'
-                f'</w:tabs>'
-            )
-            ppr.append(tabs)
-            ppr_rpr = copy.deepcopy(_make_toc_rpr_xml())
-            ppr.append(ppr_rpr)
-
-            # Indent article titles under category
-            ind = etree.SubElement(ppr, qn("w:ind"))
-            ind.set(qn("w:left"), "420")
+            # Set pPr from template TOC entry (has tabs, indent)
+            if refs.toc_entry_ppr is not None:
+                ppr_copy = copy.deepcopy(refs.toc_entry_ppr)
+                # Add indent for articles under category
+                ind = ppr_copy.find(qn("w:ind"))
+                if ind is None:
+                    ind = etree.SubElement(ppr_copy, qn("w:ind"))
+                ind.set(qn("w:left"), "420")
+                p_el.insert(0, ppr_copy)
 
             # HYPERLINK field begin
             r_begin = etree.SubElement(p_el, qn("w:r"))
-            rpr1 = copy.deepcopy(_make_toc_rpr_xml())
-            r_begin.append(rpr1)
+            r_begin.append(_make_toc_rpr(refs))
             fld_begin = etree.SubElement(r_begin, qn("w:fldChar"))
             fld_begin.set(qn("w:fldCharType"), "begin")
 
             r_instr = etree.SubElement(p_el, qn("w:r"))
-            rpr2 = copy.deepcopy(_make_toc_rpr_xml())
-            r_instr.append(rpr2)
+            r_instr.append(_make_toc_rpr(refs))
             instr_text = etree.SubElement(r_instr, qn("w:instrText"))
             instr_text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
             instr_text.text = f' HYPERLINK \\l {bookmark_name} '
 
             r_sep = etree.SubElement(p_el, qn("w:r"))
-            rpr3 = copy.deepcopy(_make_toc_rpr_xml())
-            r_sep.append(rpr3)
+            r_sep.append(_make_toc_rpr(refs))
             fld_sep = etree.SubElement(r_sep, qn("w:fldChar"))
             fld_sep.set(qn("w:fldCharType"), "separate")
 
-            # Title text
+            # Title text run
             r_title = etree.SubElement(p_el, qn("w:r"))
-            rpr_t = copy.deepcopy(_make_toc_rpr_xml())
-            r_title.append(rpr_t)
+            r_title.append(_make_toc_rpr(refs))
             t_el = etree.SubElement(r_title, qn("w:t"))
             t_el.text = title_text
 
             # Tab
             r_tab = etree.SubElement(p_el, qn("w:r"))
-            rpr_tab = copy.deepcopy(_make_toc_rpr_xml())
-            r_tab.append(rpr_tab)
+            r_tab.append(_make_toc_rpr(refs))
             etree.SubElement(r_tab, qn("w:tab"))
 
             # PAGEREF field
             r_pr_begin = etree.SubElement(p_el, qn("w:r"))
-            rpr_prb = copy.deepcopy(_make_toc_rpr_xml())
-            r_pr_begin.append(rpr_prb)
+            r_pr_begin.append(_make_toc_rpr(refs))
             fld_pr_begin = etree.SubElement(r_pr_begin, qn("w:fldChar"))
             fld_pr_begin.set(qn("w:fldCharType"), "begin")
 
             r_pr_instr = etree.SubElement(p_el, qn("w:r"))
-            rpr_pri = copy.deepcopy(_make_toc_rpr_xml())
-            r_pr_instr.append(rpr_pri)
+            r_pr_instr.append(_make_toc_rpr(refs))
             pr_instr = etree.SubElement(r_pr_instr, qn("w:instrText"))
             pr_instr.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
             pr_instr.text = f' PAGEREF {bookmark_name} \\h '
 
             r_pr_sep = etree.SubElement(p_el, qn("w:r"))
-            rpr_prs = copy.deepcopy(_make_toc_rpr_xml())
-            r_pr_sep.append(rpr_prs)
+            r_pr_sep.append(_make_toc_rpr(refs))
             fld_pr_sep = etree.SubElement(r_pr_sep, qn("w:fldChar"))
             fld_pr_sep.set(qn("w:fldCharType"), "separate")
 
             r_pg = etree.SubElement(p_el, qn("w:r"))
-            rpr_pg = copy.deepcopy(_make_toc_rpr_xml())
-            r_pg.append(rpr_pg)
+            r_pg.append(_make_toc_rpr(refs))
             pg_t = etree.SubElement(r_pg, qn("w:t"))
             pg_t.text = "1"
 
             r_pr_end = etree.SubElement(p_el, qn("w:r"))
-            rpr_pre = copy.deepcopy(_make_toc_rpr_xml())
-            r_pr_end.append(rpr_pre)
+            r_pr_end.append(_make_toc_rpr(refs))
             fld_pr_end = etree.SubElement(r_pr_end, qn("w:fldChar"))
             fld_pr_end.set(qn("w:fldCharType"), "end")
 
             # HYPERLINK end
             r_hyp_end = etree.SubElement(p_el, qn("w:r"))
-            rpr_he = copy.deepcopy(_make_toc_rpr_xml())
-            r_hyp_end.append(rpr_he)
+            r_hyp_end.append(_make_toc_rpr(refs))
             fld_hyp_end = etree.SubElement(r_hyp_end, qn("w:fldChar"))
             fld_hyp_end.set(qn("w:fldCharType"), "end")
 
@@ -572,11 +592,8 @@ def _replace_toc_entries(doc, collection: Collection):
             global_art_idx += 1
 
 
-def _replace_articles(doc, collection: Collection):
-    """
-    Remove old article content and insert new articles grouped by category.
-    Each category group is separated by a section break and gets a page header.
-    """
+def _replace_articles(doc, collection: Collection, refs: _TemplateRefs):
+    """Remove old articles and insert new ones grouped by category."""
     ns_w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
     first_sect_break_idx = None
@@ -610,7 +627,7 @@ def _replace_articles(doc, collection: Collection):
     sect_break_para = doc.paragraphs[first_sect_break_idx]
     last_inserted = sect_break_para
 
-    # Spacer
+    # Spacer after section break
     spacer = _insert_paragraph_after(doc, last_inserted)
     last_inserted = spacer
 
@@ -618,19 +635,20 @@ def _replace_articles(doc, collection: Collection):
     global_art_idx = 0
 
     for cat_idx, cat_group in enumerate(collection.categories):
-        # Category header paragraph (page header text)
         if cat_idx > 0:
-            # Section break before new category (except the first)
             break_para = _insert_paragraph_after(doc, last_inserted)
             run = break_para.add_run()
             run.add_break(WD_BREAK.PAGE)
             last_inserted = break_para
 
-        # Add a category label paragraph at the start of each section
+        # Category label (centered, 黑体 15pt bold)
         cat_header = _insert_paragraph_after(doc, last_inserted, "Normal")
         cat_header.alignment = WD_ALIGN_PARAGRAPH.CENTER
         run_cat = cat_header.add_run(cat_group.name)
-        set_run_font(run_cat, ea_font="黑体", size=Pt(15), bold=True)
+        if refs.article_title_rpr is not None:
+            rpr_copy = copy.deepcopy(refs.article_title_rpr)
+            etree.SubElement(rpr_copy, qn("w:b"))
+            run_cat._element.insert(0, rpr_copy)
         last_inserted = cat_header
 
         for art_idx_in_cat, art in enumerate(cat_group.articles):
@@ -641,14 +659,14 @@ def _replace_articles(doc, collection: Collection):
             body_paragraphs = art.body_paragraphs
             bookmark_name = f"_Toc_Art_{global_art_idx}"
 
-            # Page break before each article (except the first in this category)
+            # Page break before each article (except first in category)
             if art_idx_in_cat > 0:
                 bp = _insert_paragraph_after(doc, last_inserted)
                 run = bp.add_run()
                 run.add_break(WD_BREAK.PAGE)
                 last_inserted = bp
 
-            # Article title
+            # Article title (标題11 style, centered)
             title_para = _insert_paragraph_after(doc, last_inserted, "标题11")
             p_el = title_para._element
 
@@ -659,33 +677,22 @@ def _replace_articles(doc, collection: Collection):
             for i, line in enumerate(title_lines):
                 if i > 0:
                     run_br = title_para.add_run()
-                    set_run_font(
-                        run_br,
-                        ea_font=FONT_ARTICLE_TITLE,
-                        latin_font=FONT_ARTICLE_TITLE,
-                        size=SIZE_ARTICLE_TITLE,
-                    )
+                    if refs.article_title_rpr is not None:
+                        run_br._element.insert(0, copy.deepcopy(refs.article_title_rpr))
                     run_br.add_break()
-                run = title_para.add_run(line)
-                set_run_font(
-                    run,
-                    ea_font=FONT_ARTICLE_TITLE,
-                    latin_font=FONT_ARTICLE_TITLE,
-                    size=SIZE_ARTICLE_TITLE,
-                )
+                _add_title_run(title_para, line, refs)
 
             bm_end = etree.SubElement(p_el, qn("w:bookmarkEnd"))
             bm_end.set(qn("w:id"), str(bookmark_id_counter))
             bookmark_id_counter += 1
 
-            # Footnote — combine primary + extra
+            # Footnote
             footnote_combined = art.footnote or ""
             if art.extra_footnote:
                 if footnote_combined:
                     footnote_combined += f"  {art.extra_footnote}"
                 else:
                     footnote_combined = art.extra_footnote
-
             if footnote_combined:
                 _add_footnote_to_paragraph(title_para, footnote_combined, doc)
 
@@ -697,23 +704,20 @@ def _replace_articles(doc, collection: Collection):
                 if isinstance(para_data, list) and para_data:
                     is_centered = para_data[0].get("centered", False)
 
-                body_para = _insert_paragraph_after(doc, last_inserted, "Normal")
                 if is_centered:
+                    body_para = _insert_paragraph_after(doc, last_inserted, "Normal")
                     body_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 else:
-                    body_para.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-                    body_para.paragraph_format.first_line_indent = BODY_FIRST_INDENT
+                    body_para = _make_body_para(doc, refs, last_inserted)
 
                 if isinstance(para_data, str):
-                    run = body_para.add_run(para_data)
-                    set_run_font(run, ea_font=FONT_BODY_EA, latin_font=FONT_BODY_LATIN)
+                    _add_body_run(body_para, para_data, refs)
                 else:
                     for seg in para_data:
-                        run = body_para.add_run(seg["text"])
-                        set_run_font(
-                            run,
-                            ea_font=FONT_BODY_EA,
-                            latin_font=FONT_BODY_LATIN,
+                        _add_body_run(
+                            body_para,
+                            seg["text"],
+                            refs,
                             bold=seg.get("bold", False) or None,
                         )
 
