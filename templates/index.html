@@ -73,21 +73,6 @@
   <!-- ═══════════ STEP 1: Article Pool ═══════════ -->
   <div v-show="currentStep === 0">
 
-    <!-- URL Import -->
-    <div class="bg-white rounded-lg shadow-sm border border-gray-200 p-4 mb-4">
-      <h3 class="text-sm font-semibold text-gray-700 mb-2">通过链接导入文章</h3>
-      <div class="flex items-center gap-2">
-        <input type="text" v-model="urlInput" placeholder="粘贴文章链接，支持新华社/人民日报/求是/人民网等 (多个链接用换行或空格分隔)"
-               class="flex-1" @keydown.enter="importUrls">
-        <button class="btn-primary px-4 py-2 rounded-lg text-sm font-medium"
-                :disabled="urlImporting || !urlInput.trim()" @click="importUrls">
-          <span v-if="urlImporting">导入中...</span>
-          <span v-else>导入</span>
-        </button>
-      </div>
-      <div v-if="urlImportResult" class="text-xs mt-1.5" :class="urlImportError ? 'text-red-500' : 'text-green-600'">{{ urlImportResult }}</div>
-    </div>
-
     <!-- Batch scrape -->
     <div class="bg-white rounded-lg shadow-sm border border-gray-200 p-4 mb-4">
       <h3 class="text-sm font-semibold text-gray-700 mb-2">批量抓取</h3>
@@ -115,6 +100,24 @@
         </button>
         <span v-if="scrapeResult" class="text-xs text-gray-400">{{ scrapeResult }}</span>
       </div>
+    </div>
+
+    <!-- URL Import -->
+    <div class="bg-white rounded-lg shadow-sm border border-gray-200 p-4 mb-4">
+      <h3 class="text-sm font-semibold text-gray-700 mb-2">通过链接导入文章</h3>
+      <div class="flex items-center gap-2">
+        <input type="text" v-model="urlInput" placeholder="粘贴文章链接，多个链接用换行或空格分隔"
+               class="flex-1" @keydown.enter="importUrls">
+        <button class="btn-primary px-4 py-2 rounded-lg text-sm font-medium"
+                :disabled="urlImporting || !urlInput.trim()" @click="importUrls">
+          <span v-if="urlImporting">导入中...</span>
+          <span v-else>导入</span>
+        </button>
+      </div>
+      <p class="text-xs text-gray-400 mt-1.5">
+        支持：<span class="text-gray-500">www.news.cn</span> (新华社)、<span class="text-gray-500">paper.people.com.cn</span> (人民日报)、<span class="text-gray-500">www.qstheory.cn</span> (求是)、<span class="text-gray-500">*.people.com.cn</span> (人民网)
+      </p>
+      <div v-if="urlImportResult" class="text-xs mt-1" :class="urlImportError ? 'text-red-500' : 'text-green-600'">{{ urlImportResult }}</div>
     </div>
 
     <!-- Manual add (collapsed) -->
