@@ -2,27 +2,35 @@
 Document generator for RedDoc2 — 《学习参考资料》.
 
 Opens the reference .docx template, preserves all formatting, and replaces
-variable content: cover info, TOC, articles grouped by category with section
-breaks, footnotes, and last-page metadata.
+variable content: cover info, TOC (inside SDT), articles grouped by category
+with section breaks, footnotes, and last-page metadata.
 
 Formatting is matched by extracting reference rPr/pPr XML fragments from
 the template's own paragraphs and cloning them for new content.
 
-Template structure:
-  Para  0: "学习参考资料"             (Heading 2, 华文中宋 26pt, CENTER)
-  Para  1: "（2026年第4期 总第109期）" (Normal, bold, CENTER)
-  Para  2: (empty tab)               (Normal)
-  Para  3: "党委宣传部 编 ... 日期"   (Normal, 14pt bold)
-  Para  4: "———————..."              (toc 1, line-spacing 1.0)
-  Para  5: (empty)                   (toc 1, CENTER)
-  Para  6: "目  录"                  (toc 1, CENTER, 16pt, space-before/after)
-  Para  7-12: TOC entries            (toc 1, with HYPERLINK/PAGEREF fields)
-  Para 13: (empty) [SECTION BREAK]   (toc 1)
-  Para 14: (empty)                   (Normal Web)
-  Para 15: Article 1 title           (标题11, 黑体 15pt, CENTER)
-  Para 16+: Article 1 body           (Normal, JUSTIFY, indent 2chars, 宋体)
+Template structure (body children):
+  Children 0-50: bookmarkStart elements
+  P0 (child 51): "学习参考资料"          (Heading 2, 华文中宋 26pt, CENTER)
+  P1 (child 52): "2025年第12期…"         (Normal, bold, CENTER)
+  P2 (child 53): (empty)                 (Normal)
+  P3 (child 54): "党委宣传部 编印 日期"   (Normal, 14pt bold)
+  P4 (child 55): "———————…"              (Normal, divider line)
+  P5 (child 56): "文化强国建设"           (Normal, CENTER, 18pt thematic title)
+  P6 (child 57): abstract paragraph 1    (A-正文)
+  P7 (child 58): abstract paragraph 2    (A-正文)
+  P8 (child 59): (empty)                 (Normal)
+  P9 (child 60): (empty) [SECTION BREAK] (Normal)
+  SDT (child 61): TOC in Structured Document Tag
+    SDT-P0: "目  录"                     (style 11, 微软雅黑 18pt, CENTER)
+    SDT-P1: category header              (style 11, 华文行楷 15pt, CENTER)
+    SDT-P2+: TOC entries                 (style 11, HYPERLINK, dot-leader tab)
+    ...
+  P10+ (child 62+): Article content
+    Titles: style "1111" (黑体, CENTER, multi-line)
+    Body:   style "A-正文" (宋体, JUSTIFY, indent 2chars)
   ...
-  Last section: trailing + last page table
+  Last section break paragraph
+  Empty paragraphs + table (审核/编辑/网址/电话)
 """
 import copy
 import re
@@ -41,7 +49,7 @@ from scrapers.base import Article
 
 TEMPLATE_PATH = Path(__file__).parent / "template.docx"
 
-TOC_TAB_POS = 7483
+TOC_TAB_POS = 7597
 
 TITLE_MAX_DISPLAY_WIDTH = 25
 _TITLE_BREAK_CHARS = set("，、；：。！？——…—")
@@ -90,49 +98,87 @@ def smart_split_title(title: str, max_width: float = TITLE_MAX_DISPLAY_WIDTH) ->
 
 
 # ─── Template formatting references ─────────────────
-# These are extracted from the template at generation time and cloned
-# into every new paragraph/run to ensure exact formatting match.
 
 class _TemplateRefs:
     """Holds deep-copied XML fragments from the template."""
-    toc_entry_ppr: etree._Element = None     # pPr from a TOC entry (para 7)
-    toc_entry_rpr: etree._Element = None     # rPr from a TOC entry run
-    article_title_rpr: etree._Element = None  # rPr from an article title run (para 15 run[1])
-    body_ppr: etree._Element = None           # pPr from a body paragraph (para 16)
-    body_rpr: etree._Element = None           # rPr from a body paragraph run
+    toc_heading_ppr: etree._Element = None   # pPr from TOC "目 录" heading (SDT-P0)
+    toc_cat_ppr: etree._Element = None       # pPr from TOC category header (SDT-P1)
+    toc_cat_rpr: etree._Element = None       # rPr from TOC category header run
+    toc_entry_ppr: etree._Element = None     # pPr from a TOC entry (SDT-P2)
+    toc_entry_rpr: etree._Element = None     # rPr from a TOC entry hyperlink run
+    article_title_rpr: etree._Element = None # rPr from an article title run (P10)
+    body_ppr: etree._Element = None          # pPr from a body paragraph (P11)
+    body_rpr: etree._Element = None          # rPr from a body paragraph run
+
+
+def _find_sdt(doc):
+    """Find the SDT element containing the TOC in the document body."""
+    body = doc.element.body
+    for child in body:
+        tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+        if tag == 'sdt':
+            return child
+    return None
 
 
 def _extract_template_refs(doc) -> _TemplateRefs:
     """Extract reference formatting from the template before any modifications."""
     refs = _TemplateRefs()
+    nsmap = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
 
-    # TOC entry (para 7) — pPr with tabs, rPr
-    p7 = doc.paragraphs[7]
-    ppr7 = p7._element.find(qn("w:pPr"))
-    if ppr7 is not None:
-        refs.toc_entry_ppr = copy.deepcopy(ppr7)
-    for run in p7.runs:
-        rpr = run._element.find(qn("w:rPr"))
-        if rpr is not None:
-            refs.toc_entry_rpr = copy.deepcopy(rpr)
-            break
+    # --- TOC formatting from SDT ---
+    sdt = _find_sdt(doc)
+    if sdt is not None:
+        sdt_content = sdt.find('.//w:sdtContent', nsmap)
+        if sdt_content is not None:
+            sdt_paras = sdt_content.findall('w:p', nsmap)
 
-    # Article title (para 15, run[1] which has the 黑体 font)
-    p15 = doc.paragraphs[15]
-    if len(p15.runs) > 1:
-        rpr15 = p15.runs[1]._element.find(qn("w:rPr"))
-        if rpr15 is not None:
-            refs.article_title_rpr = copy.deepcopy(rpr15)
+            # SDT-P0: "目 录" heading
+            if len(sdt_paras) > 0:
+                ppr0 = sdt_paras[0].find('w:pPr', nsmap)
+                if ppr0 is not None:
+                    refs.toc_heading_ppr = copy.deepcopy(ppr0)
 
-    # Body paragraph (para 16) — pPr with indent + justify
-    p16 = doc.paragraphs[16]
-    ppr16 = p16._element.find(qn("w:pPr"))
-    if ppr16 is not None:
-        refs.body_ppr = copy.deepcopy(ppr16)
-    if p16.runs:
-        rpr16 = p16.runs[0]._element.find(qn("w:rPr"))
-        if rpr16 is not None:
-            refs.body_rpr = copy.deepcopy(rpr16)
+            # SDT-P1: category header (华文行楷 15pt, centered, beforeLines)
+            if len(sdt_paras) > 1:
+                ppr1 = sdt_paras[1].find('w:pPr', nsmap)
+                if ppr1 is not None:
+                    refs.toc_cat_ppr = copy.deepcopy(ppr1)
+                runs1 = sdt_paras[1].findall('w:r', nsmap)
+                if runs1:
+                    rpr1 = runs1[0].find('w:rPr', nsmap)
+                    if rpr1 is not None:
+                        refs.toc_cat_rpr = copy.deepcopy(rpr1)
+
+            # SDT-P2: first TOC entry (has hyperlink with rPr)
+            if len(sdt_paras) > 2:
+                ppr2 = sdt_paras[2].find('w:pPr', nsmap)
+                if ppr2 is not None:
+                    refs.toc_entry_ppr = copy.deepcopy(ppr2)
+                hl = sdt_paras[2].find('w:hyperlink', nsmap)
+                if hl is not None:
+                    hl_runs = hl.findall('w:r', nsmap)
+                    if hl_runs:
+                        rpr_hl = hl_runs[0].find('w:rPr', nsmap)
+                        if rpr_hl is not None:
+                            refs.toc_entry_rpr = copy.deepcopy(rpr_hl)
+
+    # --- Article title (P10, style "1111") ---
+    p10 = doc.paragraphs[10]
+    if p10.runs:
+        rpr10 = p10.runs[0]._element.find(qn("w:rPr"))
+        if rpr10 is not None:
+            refs.article_title_rpr = copy.deepcopy(rpr10)
+
+    # --- Body paragraph (P11, style "A-正文") ---
+    p11 = doc.paragraphs[11]
+    ppr11 = p11._element.find(qn("w:pPr"))
+    if ppr11 is not None:
+        refs.body_ppr = copy.deepcopy(ppr11)
+    if p11.runs:
+        rpr11 = p11.runs[0]._element.find(qn("w:rPr"))
+        if rpr11 is not None:
+            refs.body_rpr = copy.deepcopy(rpr11)
 
     return refs
 
@@ -187,7 +233,6 @@ def _make_body_para(doc, refs: _TemplateRefs, ref_paragraph):
     para = _insert_paragraph_after(doc, ref_paragraph)
     if refs.body_ppr is not None:
         ppr_copy = copy.deepcopy(refs.body_ppr)
-        # Remove any rPr inside pPr (that's paragraph-level default, we set it per-run)
         for child_rpr in ppr_copy.findall(qn("w:rPr")):
             ppr_copy.remove(child_rpr)
         para._element.insert(0, ppr_copy)
@@ -248,17 +293,12 @@ def _add_footnote_to_paragraph(paragraph, footnote_text, doc):
     fn_para = etree.SubElement(footnote_el, qn("w:p"))
     fn_ppr = etree.SubElement(fn_para, qn("w:pPr"))
     fn_pstyle = etree.SubElement(fn_ppr, qn("w:pStyle"))
-    fn_pstyle.set(qn("w:val"), "7")
-    fn_spacing = etree.SubElement(fn_ppr, qn("w:spacing"))
-    fn_spacing.set(qn("w:line"), "240")
-    fn_spacing.set(qn("w:lineRule"), "auto")
+    fn_pstyle.set(qn("w:val"), "ab")
 
     fn_ref_run = etree.SubElement(fn_para, qn("w:r"))
     fn_ref_rpr = etree.SubElement(fn_ref_run, qn("w:rPr"))
     fn_ref_style = etree.SubElement(fn_ref_rpr, qn("w:rStyle"))
-    fn_ref_style.set(qn("w:val"), "14")
-    fn_vert = etree.SubElement(fn_ref_rpr, qn("w:vertAlign"))
-    fn_vert.set(qn("w:val"), "baseline")
+    fn_ref_style.set(qn("w:val"), "af2")
     etree.SubElement(fn_ref_run, qn("w:footnoteRef"))
 
     space_run = etree.SubElement(fn_para, qn("w:r"))
@@ -277,12 +317,11 @@ def _add_footnote_to_paragraph(paragraph, footnote_text, doc):
     run_el = etree.SubElement(paragraph._element, qn("w:r"))
     run_rpr = etree.SubElement(run_el, qn("w:rPr"))
     run_rstyle = etree.SubElement(run_rpr, qn("w:rStyle"))
-    run_rstyle.set(qn("w:val"), "14")
+    run_rstyle.set(qn("w:val"), "af2")
     run_rfonts = etree.SubElement(run_rpr, qn("w:rFonts"))
-    run_rfonts.set(qn("w:hint"), "eastAsia")
-    run_lang = etree.SubElement(run_rpr, qn("w:lang"))
-    run_lang.set(qn("w:val"), "en-US")
-    run_lang.set(qn("w:eastAsia"), "zh-CN")
+    run_rfonts.set(qn("w:ascii"), "Times New Roman")
+    run_rfonts.set(qn("w:hAnsi"), "Times New Roman")
+    run_rfonts.set(qn("w:cs"), "Times New Roman")
     fn_ref = etree.SubElement(run_el, qn("w:footnoteReference"))
     fn_ref.set(qn("w:id"), str(next_id))
 
@@ -314,7 +353,7 @@ def _update_last_page_table(doc, collection: Collection):
         (0, 0): ("审核：", collection.reviewer),
         (0, 1): ("责任编辑：", collection.editors),
         (1, 0): ("网址：", collection.website),
-        (1, 1): ("联系电话：", collection.phone),
+        (1, 2): ("联系电话：", collection.phone),
     }
     for (row_idx, col_idx), (label, value) in cell_map.items():
         if row_idx >= len(table.rows) or col_idx >= len(table.columns):
@@ -332,22 +371,12 @@ def _update_last_page_table(doc, collection: Collection):
 
 # ─── TOC helpers ─────────────────────────────────────
 
-def _make_toc_rpr(refs: _TemplateRefs) -> etree._Element:
+def _make_toc_entry_rpr(refs: _TemplateRefs) -> etree._Element:
     """Clone exact TOC entry rPr from template."""
     if refs.toc_entry_rpr is not None:
         return copy.deepcopy(refs.toc_entry_rpr)
-    # Fallback
     rpr = etree.Element(qn("w:rPr"))
-    rfonts = etree.SubElement(rpr, qn("w:rFonts"))
-    rfonts.set(qn("w:hint"), "default")
-    rfonts.set(qn("w:ascii"), "Times New Roman Regular")
-    rfonts.set(qn("w:hAnsi"), "Times New Roman Regular")
-    rfonts.set(qn("w:eastAsia"), "\u5b8b\u4f53")
-    rfonts.set(qn("w:cs"), "Times New Roman Regular")
-    b = etree.SubElement(rpr, qn("w:b"))
-    b.set(qn("w:val"), "0")
-    bcs = etree.SubElement(rpr, qn("w:bCs"))
-    bcs.set(qn("w:val"), "0")
+    no_proof = etree.SubElement(rpr, qn("w:noProof"))
     return rpr
 
 
@@ -392,7 +421,7 @@ def generate_document(collection: Collection, output_path: str):
     # 1. Update cover
     _update_cover(doc, collection, refs)
 
-    # 2. Replace TOC
+    # 2. Replace TOC (inside SDT)
     _replace_toc_entries(doc, collection, refs)
 
     # 3. Clear old footnotes
@@ -410,221 +439,205 @@ def generate_document(collection: Collection, output_path: str):
 
 def _update_cover(doc, collection: Collection, refs: _TemplateRefs):
     """
-    Update cover page text, preserving template run formatting exactly.
-    """
-    # Para 0: title — preserve 华文中宋 26pt
-    _replace_para_text_preserving_format(doc.paragraphs[0], "学习参考资料")
+    Update cover page text by directly modifying existing template runs.
+    Preserves all original formatting, spacing, and paragraph structure.
 
-    # Para 1: period — preserve bold + CENTER
+    Template P3 runs: [党委宣传部][  ][编印][...spaces+YEAR][年][M][月][D][日]
+    """
+    p1 = doc.paragraphs[1]
+    p3 = doc.paragraphs[3]
+    p5 = doc.paragraphs[5]   # thematic title
+    p6 = doc.paragraphs[6]   # abstract para 1
+    p7 = doc.paragraphs[7]   # abstract para 2
+
+    # P1: period info — replace text in first non-empty run
     period_text = collection.period_display
     if not period_text:
         period_text = f"{collection.year}年"
-    _replace_para_text_preserving_format(doc.paragraphs[1], period_text)
+    _replace_para_text_preserving_format(p1, period_text)
 
-    # Para 3: editor + date — preserve 14pt bold
-    date_str = (
-        f"{collection.pub_date.year} 年 "
-        f"{collection.pub_date.month}月{collection.pub_date.day}日"
-    )
-    editor_date_text = f"党委宣传部  编印                       {date_str}"
-    _replace_para_text_preserving_format(doc.paragraphs[3], editor_date_text)
+    # P3: editor + date — only modify the year/month/day runs
+    # Run layout: [0]党委宣传部 [1]  [2]编印 [3]...2025 [4]年 [5]9 [6]月 [7]10 [8]日
+    p3_runs = p3.runs
+    if len(p3_runs) >= 9:
+        spaces = p3_runs[3].text
+        # Replace trailing year digits in run 3 (preserves leading spaces)
+        prefix_spaces = spaces.rstrip("0123456789")
+        p3_runs[3].text = prefix_spaces + str(collection.pub_date.year)
+        p3_runs[5].text = str(collection.pub_date.month)
+        p3_runs[7].text = str(collection.pub_date.day)
 
-    # Insert thematic title + abstract AFTER the divider (para 4)
-    if collection.title or collection.abstract:
-        divider_para = doc.paragraphs[4]
-        insert_after = divider_para
+    # P5: thematic title — just change the run text directly
+    if collection.title:
+        if p5.runs:
+            p5.runs[0].text = collection.title
+        else:
+            _replace_para_text_preserving_format(p5, collection.title)
+    else:
+        _clear_paragraph_content(p5)
 
-        if collection.title:
-            spacer = _insert_paragraph_after(doc, insert_after)
-            insert_after = spacer
+    # P6 + P7: abstract — split on first newline into two paragraphs
+    abstract_text = (collection.abstract or "").strip()
+    if abstract_text:
+        parts = abstract_text.split("\n", 1)
+        para1 = parts[0].strip()
+        para2 = parts[1].strip() if len(parts) > 1 else ""
 
-            title_para = _insert_paragraph_after(doc, insert_after)
-            title_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            run_t = title_para.add_run(collection.title)
-            if refs.article_title_rpr is not None:
-                rpr_copy = copy.deepcopy(refs.article_title_rpr)
-                b_el = rpr_copy.find(qn("w:b"))
-                if b_el is None:
-                    etree.SubElement(rpr_copy, qn("w:b"))
-                u_el = etree.SubElement(rpr_copy, qn("w:u"))
-                u_el.set(qn("w:val"), "single")
-                run_t._element.insert(0, rpr_copy)
-            insert_after = title_para
+        if p6.runs:
+            p6.runs[0].text = para1
+            for r in p6.runs[1:]:
+                r.text = ""
+        else:
+            _replace_para_text_preserving_format(p6, para1)
 
-        if collection.abstract:
-            spacer = _insert_paragraph_after(doc, insert_after)
-            insert_after = spacer
-
-            for para_text in collection.abstract.split("\n"):
-                para_text = para_text.strip()
-                if not para_text:
-                    continue
-                abs_para = _make_body_para(doc, refs, insert_after)
-                _add_body_run(abs_para, para_text, refs)
-                insert_after = abs_para
+        if para2:
+            if p7.runs:
+                p7.runs[0].text = para2
+                for r in p7.runs[1:]:
+                    r.text = ""
+            else:
+                _replace_para_text_preserving_format(p7, para2)
+        else:
+            _clear_paragraph_content(p7)
+    else:
+        _clear_paragraph_content(p6)
+        _clear_paragraph_content(p7)
 
 
 def _replace_toc_entries(doc, collection: Collection, refs: _TemplateRefs):
-    """Remove old TOC entries and insert new ones grouped by category."""
-    toc_heading_idx = None
-    for i, p in enumerate(doc.paragraphs):
-        text = p.text.strip().replace(" ", "").replace("\u3000", "")
-        if text == "目录":
-            toc_heading_idx = i
-            break
-    if toc_heading_idx is None:
-        toc_heading_idx = 6
+    """
+    Replace TOC entries inside the SDT by cloning template paragraphs.
+    Directly copies existing XML elements and only changes text/anchors,
+    preserving all WPS/Word-required attributes (rsidR, etc.).
+    """
+    sdt = _find_sdt(doc)
+    if sdt is None:
+        print("  [WARN] No SDT (TOC) found in template, skipping TOC")
+        return
 
-    ns_w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-    paras_to_remove = []
-    for i in range(toc_heading_idx + 1, len(doc.paragraphs)):
-        p = doc.paragraphs[i]
-        has_sectpr = p._element.find(f'.//{{{ns_w}}}sectPr') is not None
-        if has_sectpr:
-            break
-        paras_to_remove.append(p)
+    nsmap = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+    sdt_content = sdt.find('.//w:sdtContent', nsmap)
+    if sdt_content is None:
+        print("  [WARN] SDT has no sdtContent, skipping TOC")
+        return
 
-    for p in paras_to_remove:
-        _remove_paragraph(p)
+    sdt_paras = sdt_content.findall('w:p', nsmap)
+    if len(sdt_paras) < 3:
+        print("  [WARN] SDT has fewer than 3 paragraphs, cannot clone templates")
+        return
 
-    toc_heading = doc.paragraphs[toc_heading_idx]
-    last_inserted = toc_heading
+    # Deep-copy template paragraphs BEFORE removing anything
+    heading_tpl = sdt_paras[0]                    # "目 录"
+    cat_header_tpl = copy.deepcopy(sdt_paras[1])  # category header (华文行楷)
+    entry_tpl = copy.deepcopy(sdt_paras[2])       # article entry (hyperlink)
+    trailing_tpl = copy.deepcopy(sdt_paras[-1])   # trailing empty paragraph
+
+    # Remove all paragraphs except the heading
+    for p in sdt_paras[1:]:
+        sdt_content.remove(p)
 
     global_art_idx = 0
-    for cat_idx, cat_group in enumerate(collection.categories):
-        # Category header — bold, no dot leader, no page number
-        cat_para = _insert_paragraph_after(doc, last_inserted, "toc 1")
-        run_cat = cat_para.add_run(cat_group.name)
-        # Use TOC rPr but set bold to true
-        if refs.toc_entry_rpr is not None:
-            rpr_copy = copy.deepcopy(refs.toc_entry_rpr)
-            b_el = rpr_copy.find(qn("w:b"))
-            if b_el is not None:
-                b_el.set(qn("w:val"), "1")
-            else:
-                etree.SubElement(rpr_copy, qn("w:b"))
-            bcs_el = rpr_copy.find(qn("w:bCs"))
-            if bcs_el is not None:
-                bcs_el.set(qn("w:val"), "1")
-            run_cat._element.insert(0, rpr_copy)
-        last_inserted = cat_para
+    for cat_group in collection.categories:
+        # Clone category header, replace text
+        cat_p = copy.deepcopy(cat_header_tpl)
+        _set_all_text_in_element(cat_p, cat_group.name)
+        sdt_content.append(cat_p)
 
-        # Article entries under this category
         for art in cat_group.articles:
-            title_text = art.title
             bookmark_name = f"_Toc_Art_{global_art_idx}"
 
-            new_para = _insert_paragraph_after(doc, last_inserted, "toc 1")
-            p_el = new_para._element
+            # Clone entry template, update text and anchor
+            entry_p = copy.deepcopy(entry_tpl)
 
-            # Set pPr from template TOC entry (has tabs, indent)
-            if refs.toc_entry_ppr is not None:
-                ppr_copy = copy.deepcopy(refs.toc_entry_ppr)
-                # Add indent for articles under category
-                ind = ppr_copy.find(qn("w:ind"))
-                if ind is None:
-                    ind = etree.SubElement(ppr_copy, qn("w:ind"))
-                ind.set(qn("w:left"), "420")
-                p_el.insert(0, ppr_copy)
+            # Update hyperlink anchor
+            hl = entry_p.find(qn("w:hyperlink"))
+            if hl is not None:
+                hl.set(qn("w:anchor"), bookmark_name)
+                # Replace all text runs inside hyperlink with article title
+                _set_hyperlink_title(hl, art.title, bookmark_name)
 
-            # HYPERLINK field begin
-            r_begin = etree.SubElement(p_el, qn("w:r"))
-            r_begin.append(_make_toc_rpr(refs))
-            fld_begin = etree.SubElement(r_begin, qn("w:fldChar"))
-            fld_begin.set(qn("w:fldCharType"), "begin")
-
-            r_instr = etree.SubElement(p_el, qn("w:r"))
-            r_instr.append(_make_toc_rpr(refs))
-            instr_text = etree.SubElement(r_instr, qn("w:instrText"))
-            instr_text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-            instr_text.text = f' HYPERLINK \\l {bookmark_name} '
-
-            r_sep = etree.SubElement(p_el, qn("w:r"))
-            r_sep.append(_make_toc_rpr(refs))
-            fld_sep = etree.SubElement(r_sep, qn("w:fldChar"))
-            fld_sep.set(qn("w:fldCharType"), "separate")
-
-            # Title text run
-            r_title = etree.SubElement(p_el, qn("w:r"))
-            r_title.append(_make_toc_rpr(refs))
-            t_el = etree.SubElement(r_title, qn("w:t"))
-            t_el.text = title_text
-
-            # Tab
-            r_tab = etree.SubElement(p_el, qn("w:r"))
-            r_tab.append(_make_toc_rpr(refs))
-            etree.SubElement(r_tab, qn("w:tab"))
-
-            # PAGEREF field
-            r_pr_begin = etree.SubElement(p_el, qn("w:r"))
-            r_pr_begin.append(_make_toc_rpr(refs))
-            fld_pr_begin = etree.SubElement(r_pr_begin, qn("w:fldChar"))
-            fld_pr_begin.set(qn("w:fldCharType"), "begin")
-
-            r_pr_instr = etree.SubElement(p_el, qn("w:r"))
-            r_pr_instr.append(_make_toc_rpr(refs))
-            pr_instr = etree.SubElement(r_pr_instr, qn("w:instrText"))
-            pr_instr.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-            pr_instr.text = f' PAGEREF {bookmark_name} \\h '
-
-            r_pr_sep = etree.SubElement(p_el, qn("w:r"))
-            r_pr_sep.append(_make_toc_rpr(refs))
-            fld_pr_sep = etree.SubElement(r_pr_sep, qn("w:fldChar"))
-            fld_pr_sep.set(qn("w:fldCharType"), "separate")
-
-            r_pg = etree.SubElement(p_el, qn("w:r"))
-            r_pg.append(_make_toc_rpr(refs))
-            pg_t = etree.SubElement(r_pg, qn("w:t"))
-            pg_t.text = "1"
-
-            r_pr_end = etree.SubElement(p_el, qn("w:r"))
-            r_pr_end.append(_make_toc_rpr(refs))
-            fld_pr_end = etree.SubElement(r_pr_end, qn("w:fldChar"))
-            fld_pr_end.set(qn("w:fldCharType"), "end")
-
-            # HYPERLINK end
-            r_hyp_end = etree.SubElement(p_el, qn("w:r"))
-            r_hyp_end.append(_make_toc_rpr(refs))
-            fld_hyp_end = etree.SubElement(r_hyp_end, qn("w:fldChar"))
-            fld_hyp_end.set(qn("w:fldCharType"), "end")
-
-            last_inserted = new_para
+            sdt_content.append(entry_p)
             global_art_idx += 1
+
+    # Add trailing empty paragraph
+    sdt_content.append(copy.deepcopy(trailing_tpl))
+
+
+def _set_all_text_in_element(p_el, new_text: str):
+    """Replace all w:t text content in a paragraph element with new_text."""
+    ns_w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    t_elements = p_el.findall(f'.//{{{ns_w}}}t')
+    if t_elements:
+        t_elements[0].text = new_text
+        for t in t_elements[1:]:
+            t.text = ""
+
+
+def _set_hyperlink_title(hl_el, title_text: str, bookmark_name: str):
+    """
+    Update a cloned hyperlink element:
+    - Consolidate all pre-tab title runs into the first one with new title text
+    - Remove extra title runs (spaces, continuation segments)
+    - Update PAGEREF bookmark name in instrText
+    """
+    ns_w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    runs = hl_el.findall(f'{{{ns_w}}}r')
+
+    # Split runs into: title runs (before tab) and field runs (tab onward)
+    title_runs = []
+    field_runs_started = False
+    for run in runs:
+        if field_runs_started:
+            # Update PAGEREF instrText bookmark
+            instr = run.find(f'{{{ns_w}}}instrText')
+            if instr is not None:
+                instr.text = f' PAGEREF {bookmark_name} \\h '
+            continue
+        tab = run.find(f'{{{ns_w}}}tab')
+        if tab is not None:
+            field_runs_started = True
+            continue
+        title_runs.append(run)
+
+    # Set first title run to the full new title, remove extras
+    if title_runs:
+        t0 = title_runs[0].find(f'{{{ns_w}}}t')
+        if t0 is not None:
+            t0.text = title_text
+        for extra in title_runs[1:]:
+            hl_el.remove(extra)
 
 
 def _replace_articles(doc, collection: Collection, refs: _TemplateRefs):
     """Remove old articles and insert new ones grouped by category."""
     ns_w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
-    first_sect_break_idx = None
+    # Find ALL section break paragraphs
+    sect_break_indices = []
     for i, p in enumerate(doc.paragraphs):
         has_sectpr = p._element.find(f'.//{{{ns_w}}}sectPr') is not None
         if has_sectpr:
-            first_sect_break_idx = i
-            break
+            sect_break_indices.append(i)
 
-    if first_sect_break_idx is None:
-        print("[ERROR] Could not find first section break")
+    if len(sect_break_indices) < 2:
+        print("[ERROR] Need at least 2 section breaks to locate article area")
         return
 
-    second_sect_break_idx = None
-    for i, p in enumerate(doc.paragraphs):
-        if i <= first_sect_break_idx:
-            continue
-        has_sectpr = p._element.find(f'.//{{{ns_w}}}sectPr') is not None
-        if has_sectpr:
-            second_sect_break_idx = i
-            break
+    first_break_idx = sect_break_indices[0]
+    last_break_idx = sect_break_indices[-1]
 
+    print(f"  Section breaks at paragraph indices: {sect_break_indices}")
+    print(f"  Removing articles between P{first_break_idx} and P{last_break_idx}")
+
+    # Remove all paragraphs between first and last section break
     paras_to_remove = []
-    start_rm = first_sect_break_idx + 1
-    end_rm = second_sect_break_idx if second_sect_break_idx else len(doc.paragraphs)
-    for i in range(start_rm, end_rm):
+    for i in range(first_break_idx + 1, last_break_idx):
         paras_to_remove.append(doc.paragraphs[i])
     for p in paras_to_remove:
         _remove_paragraph(p)
 
-    sect_break_para = doc.paragraphs[first_sect_break_idx]
+    # Insert new content after the first section break paragraph
+    sect_break_para = doc.paragraphs[first_break_idx]
     last_inserted = sect_break_para
 
     # Spacer after section break
@@ -641,13 +654,15 @@ def _replace_articles(doc, collection: Collection, refs: _TemplateRefs):
             run.add_break(WD_BREAK.PAGE)
             last_inserted = break_para
 
-        # Category label (centered, 黑体 15pt bold)
+        # Category label (centered, bold, using article title formatting)
         cat_header = _insert_paragraph_after(doc, last_inserted, "Normal")
         cat_header.alignment = WD_ALIGN_PARAGRAPH.CENTER
         run_cat = cat_header.add_run(cat_group.name)
         if refs.article_title_rpr is not None:
             rpr_copy = copy.deepcopy(refs.article_title_rpr)
-            etree.SubElement(rpr_copy, qn("w:b"))
+            b_el = rpr_copy.find(qn("w:b"))
+            if b_el is None:
+                etree.SubElement(rpr_copy, qn("w:b"))
             run_cat._element.insert(0, rpr_copy)
         last_inserted = cat_header
 
@@ -666,8 +681,8 @@ def _replace_articles(doc, collection: Collection, refs: _TemplateRefs):
                 run.add_break(WD_BREAK.PAGE)
                 last_inserted = bp
 
-            # Article title (标題11 style, centered)
-            title_para = _insert_paragraph_after(doc, last_inserted, "标题11")
+            # Article title (style "1111", centered)
+            title_para = _insert_paragraph_after(doc, last_inserted, "1111")
             p_el = title_para._element
 
             bm_start = etree.SubElement(p_el, qn("w:bookmarkStart"))
@@ -724,3 +739,12 @@ def _replace_articles(doc, collection: Collection, refs: _TemplateRefs):
                 last_inserted = body_para
 
             global_art_idx += 1
+
+    # Move the SDT (TOC) back to its correct position: right after the
+    # cover section break and before the first article content.
+    # The insertions above used addnext() which pushed the SDT to the end.
+    sdt = _find_sdt(doc)
+    if sdt is not None:
+        body = doc.element.body
+        sect_break_el = doc.paragraphs[first_break_idx]._element
+        sect_break_el.addnext(sdt)
