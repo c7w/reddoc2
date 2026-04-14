@@ -20,6 +20,7 @@ from .base import (
     merge_segments,
     parse_segments,
     normalize_quotes,
+    normalize_text_line,
 )
 
 
@@ -161,24 +162,38 @@ class RmrbScraper(BaseScraper):
             article.footnote = "来源：《人民日报》。"
         if not article.source_label:
             article.source_label = "《人民日报》"
-        article.body_paragraphs = extract_body_paragraphs(content_html)
+        article.extra_footnote, extra_line = self._extract_extra_footnote(content_html)
+        article.body_paragraphs = extract_body_paragraphs(
+            content_html,
+            strip_prefixes=self._source_strip_prefixes(article),
+            drop_exact_lines=[extra_line] if extra_line else [],
+        )
 
         # footnote was pre-set from the page number info during list fetch
         # but also check for extra footnote text
-        article.extra_footnote = self._extract_extra_footnote(content_html)
-
         return article
 
     @staticmethod
-    def _extract_extra_footnote(content_html: str) -> str:
+    def _extract_extra_footnote(content_html: str) -> tuple[str, str]:
         """Check for ※这是习近平总书记... type descriptions."""
         if not content_html:
-            return ""
+            return "", ""
         soup = BeautifulSoup(content_html, "lxml")
         for p in soup.find_all("p"):
-            text = p.get_text(strip=True)
+            text = normalize_text_line(p.get_text(" ", strip=False))
             if text.startswith("※") or text.startswith("*"):
                 match = re.search(r"[※*]\s*(这是.+)", text)
                 if match:
-                    return match.group(1)
-        return ""
+                    return match.group(1), text
+        return "", ""
+
+    @staticmethod
+    def _source_strip_prefixes(article: Article) -> list[str]:
+        prefixes = [
+            article.footnote,
+            article.footnote.rstrip("。"),
+            f"来源：{article.source_label}。",
+            f"来源：{article.source_label}",
+            article.source_label,
+        ]
+        return [normalize_text_line(prefix) for prefix in prefixes if prefix]

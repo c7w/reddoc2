@@ -9,6 +9,7 @@ Footnote format: 新华社北京2026年3月5日电。
 import re
 import requests
 from datetime import date
+from dataclasses import dataclass, field
 from bs4 import BeautifulSoup
 
 from .base import (
@@ -16,15 +17,25 @@ from .base import (
     Article,
     extract_article_titles,
     extract_body_paragraphs,
+    is_caption_paragraph,
+    is_title_block,
+    normalize_text_line,
 )
 
 # Match date in news.cn URL: /YYYYMMDD/
 RE_URL_DATE = re.compile(r"/(\d{4})(\d{2})(\d{2})/[0-9a-f]+/c\.html")
 
-# Xinhua source line — may or may not include 年
+# Xinhua source line — may or may not include 年 or inline reporter
 RE_XINHUA_SOURCE = re.compile(
-    r"((?:新华社|人民日报|光明日报|中新社|中央广播电视总台)"
-    r"(.{0,10}?)(\d{1,4}年)?(\d{1,2})月(\d{1,2})日电)"
+    r"^(?P<prefix>"
+    r"(?P<agency>新华社|新华网|人民日报|光明日报|中新社|中央广播电视总台)"
+    r"(?P<location>.{0,12}?)"
+    r"(?:(?P<year>\d{4})年)?(?P<month>\d{1,2})月(?P<day>\d{1,2})日电"
+    r"(?:[（(](?P<inline_reporter>记者[^）)]{1,40})[）)])?"
+    r")"
+)
+RE_XINHUA_REPORTER_LINE = re.compile(
+    r"^(?:新华社|新华网)?(?:“新华视点”)?记者[^。！？]{1,50}$"
 )
 
 # Sections to scrape from the homepage / sub-pages
@@ -33,6 +44,14 @@ SCRAPE_URLS = [
     "https://www.news.cn/politics/leaders/xijinping/index.htm",
     "https://www.news.cn/politics/xxjxs/index.htm",
 ]
+
+
+@dataclass
+class XinhuaLeadInfo:
+    footnote: str = ""
+    source_label: str = ""
+    strip_prefixes: list[str] = field(default_factory=list)
+    drop_lines: list[str] = field(default_factory=list)
 
 
 class XinhuaScraper(BaseScraper):
@@ -125,11 +144,6 @@ class XinhuaScraper(BaseScraper):
         content_html = str(content_div) if content_div else ""
         article.content_html = content_html
 
-        article.footnote = self._extract_xinhua_footnote(content_html, article.date)
-        if not article.footnote:
-            article.footnote = "来源：新华社。"
-        article.source_label = article.footnote if article.footnote else "新华社"
-
         article.title_lines = extract_article_titles(content_html)
         if not article.title_lines:
             # Try <title> tag as fallback
@@ -142,46 +156,95 @@ class XinhuaScraper(BaseScraper):
         if not article.title and article.title_lines:
             article.title = article.title_lines[0]
 
+        lead_info = self._extract_xinhua_lead(
+            content_html,
+            article.date,
+            article.title_lines,
+        )
+        article.footnote = lead_info.footnote
+        if not article.footnote:
+            article.footnote = "来源：新华社。"
+        article.source_label = lead_info.source_label or article.footnote or "新华社"
+
         article.body_paragraphs = extract_body_paragraphs(
-            content_html, source_footnote=article.footnote
+            content_html,
+            strip_prefixes=lead_info.strip_prefixes,
+            drop_exact_lines=lead_info.drop_lines,
         )
 
         return article
 
-    def _extract_xinhua_footnote(self, content_html: str, article_date: date | None = None) -> str:
-        """
-        Extract "新华社XX X月X日电" from article body.
-        Per requirements, the footnote must include the year.
-        If the original text omits the year, we add it from article_date.
-        """
+    def _extract_xinhua_lead(
+        self,
+        content_html: str,
+        article_date: date | None = None,
+        title_lines: list[str] | None = None,
+    ) -> XinhuaLeadInfo:
+        """Extract source metadata and body cleanup hints from the lead."""
         if not content_html:
-            return ""
+            return XinhuaLeadInfo()
+
         soup = BeautifulSoup(content_html, "lxml")
+        candidates: list[str] = []
         for p in soup.find_all("p"):
-            text = p.get_text(strip=True)
+            text = normalize_text_line(p.get_text(" ", strip=False))
             if not text:
                 continue
-            # Skip image captions (楷体 styled)
-            style = p.find("span", style=True)
-            if style and "楷体" in (style.get("style") or ""):
+            if is_caption_paragraph(p, text):
                 continue
-            strong_tags = p.find_all("strong")
-            if strong_tags and all(
-                child.name in ("strong", "b", "span")
-                or (isinstance(child, str) and not child.strip())
-                for child in p.children
-            ):
+            if is_title_block(p):
                 continue
-            match = RE_XINHUA_SOURCE.search(text)
-            if match:
-                full = match.group(1)
-                has_year = match.group(3)
-                if not has_year and article_date:
-                    # Insert year before the month
-                    month = match.group(4)
-                    insert_pos = full.find(f"{month}月")
-                    if insert_pos >= 0:
-                        full = full[:insert_pos] + f"{article_date.year}年" + full[insert_pos:]
-                return full
-            break
-        return ""
+            candidates.append(text)
+            if len(candidates) >= 4:
+                break
+
+        if not candidates:
+            return XinhuaLeadInfo()
+
+        lead = candidates[0]
+        match = RE_XINHUA_SOURCE.match(lead)
+        if not match:
+            return XinhuaLeadInfo()
+
+        agency = match.group("agency")
+        location = match.group("location") or ""
+        year = match.group("year") or (str(article_date.year) if article_date else "")
+        month = match.group("month")
+        day = match.group("day")
+        raw_prefix = match.group("prefix")
+
+        footnote_core = f"{agency}{location}{year}年{month}月{day}日电" if year else raw_prefix
+        footnote = f"{footnote_core}。"
+        drop_lines: list[str] = []
+
+        remainder = normalize_text_line(lead[len(raw_prefix):])
+        if remainder and self._looks_like_title_line(remainder, title_lines or []):
+            drop_lines.append(remainder)
+
+        if len(candidates) > 1 and RE_XINHUA_REPORTER_LINE.match(candidates[1]):
+            drop_lines.append(candidates[1])
+
+        return XinhuaLeadInfo(
+            footnote=footnote,
+            source_label=footnote.rstrip("。"),
+            strip_prefixes=[raw_prefix],
+            drop_lines=drop_lines,
+        )
+
+    @staticmethod
+    def _looks_like_title_line(text: str, title_lines: list[str]) -> bool:
+        text = normalize_text_line(text)
+        if not text:
+            return False
+
+        if text.startswith(("题：", "题:")):
+            return True
+
+        normalized_titles = {
+            normalize_text_line(title).lstrip("题：").lstrip("题:") for title in title_lines if title
+        }
+        normalized_text = text.lstrip("题：").lstrip("题:")
+        if normalized_text in normalized_titles:
+            return True
+
+        return len(text) <= 80 and not any(mark in text for mark in "。！？")

@@ -40,6 +40,7 @@ from pathlib import Path
 from docx import Document
 from docx.shared import Pt, Cm
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_BREAK
+from docx.enum.section import WD_SECTION_START
 from docx.oxml.ns import qn, nsdecls
 from docx.oxml import parse_xml
 import lxml.etree as etree
@@ -109,6 +110,9 @@ class _TemplateRefs:
     article_title_rpr: etree._Element = None # rPr from an article title run (P10)
     body_ppr: etree._Element = None          # pPr from a body paragraph (P11)
     body_rpr: etree._Element = None          # rPr from a body paragraph run
+    header_ppr: etree._Element = None        # pPr from an article-section header paragraph
+    header_rpr: etree._Element = None        # rPr from an article-section header run
+    article_section_sectpr: etree._Element = None  # sectPr for article sections
 
 
 def _find_sdt(doc):
@@ -180,6 +184,28 @@ def _extract_template_refs(doc) -> _TemplateRefs:
         if rpr11 is not None:
             refs.body_rpr = copy.deepcopy(rpr11)
 
+    # --- Article-section header / sectPr (for per-category headers) ---
+    if len(doc.sections) > 1:
+        article_section = doc.sections[1]
+        refs.article_section_sectpr = copy.deepcopy(article_section._sectPr)
+
+        header_paras = article_section.header.paragraphs
+        if header_paras:
+            header_para = header_paras[0]
+            ppr = header_para._element.find(qn("w:pPr"))
+            if ppr is not None:
+                refs.header_ppr = copy.deepcopy(ppr)
+
+            if header_para.runs:
+                ref_run = header_para.runs[0]
+                for run in header_para.runs:
+                    if run.text.strip():
+                        ref_run = run
+                        break
+                rpr = ref_run._element.find(qn("w:rPr"))
+                if rpr is not None:
+                    refs.header_rpr = copy.deepcopy(rpr)
+
     return refs
 
 
@@ -208,6 +234,16 @@ def _clear_paragraph_content(paragraph):
     for child in list(p):
         if child.tag != qn("w:pPr"):
             p.remove(child)
+
+
+def _replace_paragraph_properties(paragraph, ref_ppr):
+    """Replace paragraph properties with a deep-copied reference pPr."""
+    p = paragraph._element
+    existing_ppr = p.find(qn("w:pPr"))
+    if existing_ppr is not None:
+        p.remove(existing_ppr)
+    if ref_ppr is not None:
+        p.insert(0, copy.deepcopy(ref_ppr))
 
 
 def _replace_para_text_preserving_format(paragraph, new_text: str):
@@ -382,29 +418,41 @@ def _make_toc_entry_rpr(refs: _TemplateRefs) -> etree._Element:
 
 # ─── Section break / header helpers ──────────────────
 
-def _add_section_break_after(doc, ref_paragraph, header_text: str = ""):
+def _add_section_break_after(doc, ref_paragraph, refs: _TemplateRefs):
+    """Insert a next-page section break after ref_paragraph."""
     break_para = _insert_paragraph_after(doc, ref_paragraph)
-    p_el = break_para._element
-    ppr = p_el.get_or_add_pPr()
-    sect_pr = etree.SubElement(ppr, qn("w:sectPr"))
 
-    pg_sz = etree.SubElement(sect_pr, qn("w:pgSz"))
-    pg_sz.set(qn("w:w"), "10319")
-    pg_sz.set(qn("w:h"), "14571")
-    pg_mar = etree.SubElement(sect_pr, qn("w:pgMar"))
-    pg_mar.set(qn("w:top"), "1440")
-    pg_mar.set(qn("w:right"), "1417")
-    pg_mar.set(qn("w:bottom"), "1440")
-    pg_mar.set(qn("w:left"), "1417")
-    pg_mar.set(qn("w:header"), "851")
-    pg_mar.set(qn("w:footer"), "992")
-    pg_mar.set(qn("w:gutter"), "0")
+    if refs.article_section_sectpr is not None:
+        sect_pr = copy.deepcopy(refs.article_section_sectpr)
+    else:
+        sect_pr = copy.deepcopy(doc.sections[-1]._sectPr)
 
-    if header_text:
-        hdr_ref = etree.SubElement(sect_pr, qn("w:headerReference"))
-        hdr_ref.set(qn("w:type"), "default")
+    for child in list(sect_pr):
+        tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+        if tag in {"headerReference", "footerReference"}:
+            sect_pr.remove(child)
 
+    sect_pr.start_type = WD_SECTION_START.NEW_PAGE
+    break_para._element.set_sectPr(sect_pr)
     return break_para
+
+
+def _set_section_header_text(section, text: str, refs: _TemplateRefs):
+    """Set section header text using the template header formatting."""
+    header = section.header
+    if header.is_linked_to_previous:
+        header.is_linked_to_previous = False
+
+    para = header.paragraphs[0] if header.paragraphs else header.add_paragraph()
+    _replace_paragraph_properties(para, refs.header_ppr)
+    _clear_paragraph_content(para)
+
+    run = para.add_run(text)
+    if refs.header_rpr is not None:
+        run._element.insert(0, copy.deepcopy(refs.header_rpr))
+
+    for extra_para in header.paragraphs[1:]:
+        _clear_paragraph_content(extra_para)
 
 
 # ─── Main generation ─────────────────────────────────
@@ -429,6 +477,9 @@ def generate_document(collection: Collection, output_path: str):
 
     # 4. Replace article content (with category sections)
     _replace_articles(doc, collection, refs)
+
+    # 4.1 Update per-category headers after sections are rebuilt
+    _update_category_headers(doc, collection, refs)
 
     # 5. Update last page table
     _update_last_page_table(doc, collection)
@@ -648,24 +699,6 @@ def _replace_articles(doc, collection: Collection, refs: _TemplateRefs):
     global_art_idx = 0
 
     for cat_idx, cat_group in enumerate(collection.categories):
-        if cat_idx > 0:
-            break_para = _insert_paragraph_after(doc, last_inserted)
-            run = break_para.add_run()
-            run.add_break(WD_BREAK.PAGE)
-            last_inserted = break_para
-
-        # Category label (centered, bold, using article title formatting)
-        cat_header = _insert_paragraph_after(doc, last_inserted, "Normal")
-        cat_header.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run_cat = cat_header.add_run(cat_group.name)
-        if refs.article_title_rpr is not None:
-            rpr_copy = copy.deepcopy(refs.article_title_rpr)
-            b_el = rpr_copy.find(qn("w:b"))
-            if b_el is None:
-                etree.SubElement(rpr_copy, qn("w:b"))
-            run_cat._element.insert(0, rpr_copy)
-        last_inserted = cat_header
-
         for art_idx_in_cat, art in enumerate(cat_group.articles):
             raw_title_lines = art.title_lines if art.title_lines else [art.title]
             title_lines: list[str] = []
@@ -740,6 +773,9 @@ def _replace_articles(doc, collection: Collection, refs: _TemplateRefs):
 
             global_art_idx += 1
 
+        if cat_idx < len(collection.categories) - 1:
+            last_inserted = _add_section_break_after(doc, last_inserted, refs)
+
     # Move the SDT (TOC) back to its correct position: right after the
     # cover section break and before the first article content.
     # The insertions above used addnext() which pushed the SDT to the end.
@@ -748,3 +784,10 @@ def _replace_articles(doc, collection: Collection, refs: _TemplateRefs):
         body = doc.element.body
         sect_break_el = doc.paragraphs[first_break_idx]._element
         sect_break_el.addnext(sdt)
+
+
+def _update_category_headers(doc, collection: Collection, refs: _TemplateRefs):
+    """Map each category name onto its corresponding article section header."""
+    article_sections = list(doc.sections[1:-1])
+    for section, cat_group in zip(article_sections, collection.categories):
+        _set_section_header_text(section, cat_group.name, refs)

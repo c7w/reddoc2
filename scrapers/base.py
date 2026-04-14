@@ -62,6 +62,18 @@ class Article:
 # ─── Shared text utilities ────────────────────────────
 
 RE_REPORTER = re.compile(r"[（\(]\s*记者[^）\)]{1,30}[）\)]\s*$")
+RE_CAPTION_CREDIT = re.compile(
+    r"(?:新华社记者[^。]{0,24}摄|新华社发|人民图片[^。]{0,24}(?:摄|/摄)|"
+    r"[^。]{0,16}(?:供图|制图)|[^。]{0,24}/摄)\s*$"
+)
+RE_GENERIC_SOURCE_LEAD = re.compile(
+    r"^(?P<prefix>"
+    r"(?:新华社|新华网|人民日报|光明日报|中新社|中央广播电视总台)"
+    r"[^。！？\n]{0,24}?"
+    r"(?:\d{1,4}年)?\d{1,2}月\d{1,2}日电"
+    r"(?:[（(]记者[^）)]{1,40}[）)])?"
+    r")"
+)
 
 
 def normalize_quotes(text: str) -> str:
@@ -79,6 +91,11 @@ def normalize_quotes(text: str) -> str:
         else:
             result.append(ch)
     return "".join(result)
+
+
+def normalize_text_line(text: str) -> str:
+    """Collapse whitespace into a single-line string."""
+    return re.sub(r"\s+", " ", text or "").strip()
 
 
 def parse_segments(element) -> list[dict]:
@@ -142,7 +159,98 @@ def _is_title_block(tag) -> bool:
     return False
 
 
-def extract_body_paragraphs(content_html: str, source_footnote: str = "") -> list[list[dict]]:
+def is_title_block(tag) -> bool:
+    """Public wrapper for title-like paragraph detection."""
+    return _is_title_block(tag)
+
+
+def _collect_style_blob(tag) -> str:
+    parts: list[str] = []
+    if tag.get("style"):
+        parts.append(tag["style"])
+    parts.extend(tag.get("class", []))
+    for span in tag.find_all("span"):
+        if span.get("style"):
+            parts.append(span["style"])
+        parts.extend(span.get("class", []))
+    return " ".join(parts).lower()
+
+
+def is_caption_paragraph(tag, text: str = "") -> bool:
+    """Heuristically detect image/chart caption paragraphs."""
+    text = normalize_text_line(text or tag.get_text(" ", strip=False))
+    if not text:
+        return False
+
+    style_blob = _collect_style_blob(tag)
+    has_caption_style = any(
+        keyword in style_blob for keyword in ("楷体", "仿宋", "fangsong")
+    )
+    has_caption_credit = bool(RE_CAPTION_CREDIT.search(text))
+    has_figure_marker = "图为" in text
+
+    if has_caption_credit and (has_caption_style or has_figure_marker):
+        return True
+
+    if has_caption_style and (
+        text.startswith("这是")
+        or re.match(r"^\d{1,4}年?\d{1,2}月\d{1,2}日", text)
+        or has_figure_marker
+    ):
+        return True
+
+    return False
+
+
+def extract_leading_source_prefix(text: str) -> str:
+    """Extract a leading newswire/source prefix from a paragraph."""
+    text = normalize_text_line(text)
+    match = RE_GENERIC_SOURCE_LEAD.match(text)
+    return match.group("prefix") if match else ""
+
+
+def _consume_prefix(text: str, prefix: str) -> str:
+    if prefix and text.startswith(prefix):
+        return text[len(prefix):].lstrip()
+    return text
+
+
+def _strip_prefix_from_segments(segments: list[dict], prefixes: list[str]) -> list[dict]:
+    """Remove the first matching prefix from merged segments."""
+    if not segments or not prefixes:
+        return segments
+
+    combined = "".join(seg["text"] for seg in segments)
+    prefix = next((p for p in prefixes if p and combined.startswith(p)), "")
+    if not prefix:
+        return segments
+
+    remaining = len(prefix)
+    new_segments: list[dict] = []
+    for seg in segments:
+        text = seg["text"]
+        if remaining:
+            if len(text) <= remaining:
+                remaining -= len(text)
+                continue
+            text = text[remaining:]
+            remaining = 0
+        new_seg = dict(seg)
+        new_seg["text"] = text
+        new_segments.append(new_seg)
+
+    if new_segments:
+        new_segments[0]["text"] = new_segments[0]["text"].lstrip()
+    return [seg for seg in new_segments if seg["text"].strip()]
+
+
+def extract_body_paragraphs(
+    content_html: str,
+    source_footnote: str = "",
+    strip_prefixes: Optional[list[str]] = None,
+    drop_exact_lines: Optional[list[str]] = None,
+    remove_captions: bool = True,
+) -> list[list[dict]]:
     """
     Extract body paragraphs from HTML, skipping centered title paragraphs
     at the top. Preserves centered sub-headings within the body.
@@ -153,10 +261,21 @@ def extract_body_paragraphs(content_html: str, source_footnote: str = "") -> lis
     soup = BeautifulSoup(content_html, "lxml")
     body_paragraphs: list[list[dict]] = []
     found_body = False
+    prefixes = [normalize_text_line(p) for p in (strip_prefixes or []) if p]
+    if source_footnote:
+        prefixes.append(normalize_text_line(source_footnote))
+    prefixes = sorted(set(prefixes), key=len, reverse=True)
+    drop_lines = {
+        normalize_text_line(line) for line in (drop_exact_lines or []) if line
+    }
 
     for p in soup.find_all("p"):
-        text = re.sub(r"\s+", " ", p.get_text(strip=False)).strip()
+        text = normalize_text_line(p.get_text(" ", strip=False))
         if not text:
+            continue
+        if remove_captions and is_caption_paragraph(p, text):
+            continue
+        if text in drop_lines:
             continue
         centered = _is_centered(p)
         if not found_body and _is_title_block(p):
@@ -167,13 +286,22 @@ def extract_body_paragraphs(content_html: str, source_footnote: str = "") -> lis
         if not segments:
             continue
 
-        if not body_paragraphs and source_footnote:
-            first_text = segments[0]["text"]
-            if first_text.startswith(source_footnote):
-                segments[0]["text"] = first_text[len(source_footnote):].lstrip()
-                if not segments[0]["text"]:
-                    segments.pop(0)
+        if not body_paragraphs and prefixes:
+            segments = _strip_prefix_from_segments(segments, prefixes)
+            if not segments:
+                continue
+            if normalize_text_line("".join(seg["text"] for seg in segments)) in drop_lines:
+                continue
+
+        if not body_paragraphs:
+            generic_prefix = extract_leading_source_prefix(
+                "".join(seg["text"] for seg in segments)
+            )
+            if generic_prefix:
+                segments = _strip_prefix_from_segments(segments, [generic_prefix])
                 if not segments:
+                    continue
+                if normalize_text_line("".join(seg["text"] for seg in segments)) in drop_lines:
                     continue
 
         if centered:
