@@ -22,8 +22,11 @@ from .base import (
     normalize_text_line,
 )
 
-# Match date in news.cn URL: /YYYYMMDD/
-RE_URL_DATE = re.compile(r"/(\d{4})(\d{2})(\d{2})/[0-9a-f]+/c\.html")
+# Match date in common news.cn / xinhuanet URL forms
+RE_URL_DATE_PATTERNS = [
+    re.compile(r"/(\d{4})(\d{2})(\d{2})/[0-9a-f]+/c\.html"),
+    re.compile(r"/(\d{4})-(\d{2})/(\d{2})/c_[^.]+\.htm"),
+]
 
 # Xinhua source line — may or may not include 年 or inline reporter
 RE_XINHUA_SOURCE = re.compile(
@@ -85,11 +88,9 @@ class XinhuaScraper(BaseScraper):
                     if href in seen_urls:
                         continue
 
-                    m = RE_URL_DATE.search(href)
-                    if not m:
+                    art_date = self._extract_date_from_url(href)
+                    if not art_date:
                         continue
-
-                    art_date = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
                     if not (start_date <= art_date <= end_date):
                         continue
 
@@ -120,6 +121,11 @@ class XinhuaScraper(BaseScraper):
     def fetch_article_detail(self, article: Article) -> Article:
         if not article.url:
             return article
+
+        url_date = self._extract_date_from_url(article.url)
+        if url_date is not None:
+            article.date = url_date
+            article.date_str = url_date.isoformat()
 
         try:
             resp = requests.get(article.url, headers=self.HEADERS, timeout=15)
@@ -173,6 +179,18 @@ class XinhuaScraper(BaseScraper):
         )
 
         return article
+
+    @staticmethod
+    def _extract_date_from_url(url: str) -> date | None:
+        for pattern in RE_URL_DATE_PATTERNS:
+            match = pattern.search(url)
+            if not match:
+                continue
+            try:
+                return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+            except ValueError:
+                return None
+        return None
 
     def _extract_xinhua_lead(
         self,

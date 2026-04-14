@@ -104,6 +104,21 @@ class ExtractionTests(unittest.TestCase):
         )
         self.assertEqual(_paragraph_texts(body), ["正文首段。", "后续正文。"])
 
+    def test_xinhua_extracts_date_from_old_and_new_urls(self):
+        scraper = XinhuaScraper()
+        self.assertEqual(
+            scraper._extract_date_from_url(
+                "http://www.news.cn/politics/leaders/2023-09/27/c_1129889362.htm"
+            ).isoformat(),
+            "2023-09-27",
+        )
+        self.assertEqual(
+            scraper._extract_date_from_url(
+                "https://www.news.cn/20250331/3011737b5bbd402b8756186f386b7c9d/c.html"
+            ).isoformat(),
+            "2025-03-31",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
