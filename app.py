@@ -72,52 +72,8 @@ def index():
 
 @app.route("/api/scrape", methods=["POST"])
 def api_scrape():
-    """
-    Scrape articles from one or more sources.
-    Body: {
-        sources: ["xinhua", "rmrb", "qiushi"],
-        start_date: "YYYY-MM-DD",
-        end_date: "YYYY-MM-DD"
-    }
-    Returns list of Article dicts added to the pool.
-    """
-    payload = request.get_json(force=True)
-    sources = payload.get("sources", [])
-    start_str = payload.get("start_date", "")
-    end_str = payload.get("end_date", "")
-
-    if not start_str or not end_str:
-        return jsonify({"error": "start_date and end_date are required"}), 400
-    if not sources:
-        return jsonify({"error": "At least one source is required"}), 400
-
-    try:
-        start_date = date.fromisoformat(start_str)
-        end_date = date.fromisoformat(end_str)
-    except ValueError:
-        return jsonify({"error": "Invalid date format, use YYYY-MM-DD"}), 400
-
-    new_articles: list[dict] = []
-    for src_key in sources:
-        scraper_cls = SCRAPERS.get(src_key)
-        if not scraper_cls:
-            continue
-        scraper = scraper_cls()
-        print(f"Scraping {src_key}...")
-        try:
-            arts = scraper.fetch_article_list(start_date, end_date)
-            for art in arts:
-                if art.id not in _article_pool:
-                    _article_pool[art.id] = art
-                    new_articles.append(art.to_dict())
-        except Exception as e:
-            print(f"  [ERROR] {src_key}: {e}")
-
-    return jsonify({
-        "new_count": len(new_articles),
-        "total_pool": len(_article_pool),
-        "articles": new_articles,
-    })
+    """Batch scraping has been retired; use URL import or manual add instead."""
+    return jsonify({"error": "批量抓取功能已下线，请使用链接导入或手动添加文章。"}), 410
 
 
 # ─── API: Article pool ───────────────────────────────
