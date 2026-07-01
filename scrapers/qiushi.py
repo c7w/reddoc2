@@ -182,10 +182,11 @@ class QiushiScraper(BaseScraper):
         if not article.title and article.title_lines:
             article.title = article.title_lines[0]
 
-        if not article.footnote:
-            article.footnote = "来源：《求是》。"
-        if not article.source_label:
-            article.source_label = "《求是》"
+        issue_label = self._extract_issue_label(soup)
+        if not article.source_label or article.source_label == "《求是》":
+            article.source_label = issue_label or "《求是》"
+        if not article.footnote or article.footnote == "来源：《求是》。":
+            article.footnote = f"来源：{article.source_label}。"
 
         article.extra_footnote, extra_line = self._extract_extra_footnote(content_html)
         article.body_paragraphs = extract_body_paragraphs(
@@ -195,6 +196,29 @@ class QiushiScraper(BaseScraper):
         )
 
         return article
+
+    @staticmethod
+    def _extract_issue_label(soup: BeautifulSoup) -> str:
+        """Find 《求是》YYYY年第N期 from article metadata or nearby page text."""
+        candidates: list[str] = []
+        for selector in [
+            "meta[name='source']",
+            "meta[name='publishsource']",
+            "meta[property='article:published_time']",
+            "title",
+        ]:
+            el = soup.select_one(selector)
+            if not el:
+                continue
+            candidates.append(el.get("content", "") if el.name == "meta" else el.get_text(" ", strip=True))
+        body_text = soup.get_text(" ", strip=True)
+        candidates.append(body_text[:5000])
+
+        for text in candidates:
+            match = RE_ISSUE_LABEL.search(text or "")
+            if match:
+                return f"《求是》{match.group(1)}年第{match.group(2)}期"
+        return ""
 
     @staticmethod
     def _extract_extra_footnote(content_html: str) -> tuple[str, str]:

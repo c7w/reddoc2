@@ -64,7 +64,19 @@ class Article:
 RE_REPORTER = re.compile(r"[（\(]\s*记者[^）\)]{1,30}[）\)]\s*$")
 RE_CAPTION_CREDIT = re.compile(
     r"(?:新华社记者[^。]{0,24}摄|新华社发|人民图片[^。]{0,24}(?:摄|/摄)|"
-    r"[^。]{0,16}(?:供图|制图)|[^。]{0,24}/摄)\s*$"
+    r"[^。]{0,24}(?:供图|制图|摄制|摄影)|[^。]{0,24}/摄)\s*$"
+)
+RE_STAFF_LINE = re.compile(
+    r"^(?:"
+    r"(?:责任编辑|编辑|责编|校对|审核|监制|统筹|策划|制作|出品)"
+    r"|(?:文字|文字记者|摄影|摄像|视频|海报|海报设计|设计|记录|整理)"
+    r")[:：]\s*[^。！？]{1,80}$"
+)
+RE_BOILERPLATE_LINE = re.compile(
+    r"(?:"
+    r"客户端下载|客户端|手机人民网|扫描二维码|关注我们|返回首页|更多精彩|"
+    r"相关新闻|相关链接|延伸阅读|版权声明|本网专稿|打印本页|关闭窗口"
+    r")"
 )
 RE_GENERIC_SOURCE_LEAD = re.compile(
     r"^(?P<prefix>"
@@ -187,7 +199,7 @@ def is_caption_paragraph(tag, text: str = "") -> bool:
         keyword in style_blob for keyword in ("楷体", "仿宋", "fangsong")
     )
     has_caption_credit = bool(RE_CAPTION_CREDIT.search(text))
-    has_figure_marker = "图为" in text
+    has_figure_marker = "图为" in text or text.startswith(("上图：", "下图："))
 
     if has_caption_credit and (has_caption_style or has_figure_marker):
         return True
@@ -199,6 +211,18 @@ def is_caption_paragraph(tag, text: str = "") -> bool:
     ):
         return True
 
+    return False
+
+
+def is_noise_paragraph(text: str) -> bool:
+    """Detect obvious page chrome, staff credits, and non-article utility text."""
+    text = normalize_text_line(text)
+    if not text:
+        return True
+    if RE_STAFF_LINE.match(text):
+        return True
+    if len(text) <= 80 and RE_BOILERPLATE_LINE.search(text):
+        return True
     return False
 
 
@@ -272,6 +296,8 @@ def extract_body_paragraphs(
     for p in soup.find_all("p"):
         text = normalize_text_line(p.get_text(" ", strip=False))
         if not text:
+            continue
+        if is_noise_paragraph(text):
             continue
         if remove_captions and is_caption_paragraph(p, text):
             continue

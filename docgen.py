@@ -54,6 +54,8 @@ TOC_TAB_POS = 7597
 
 TITLE_MAX_DISPLAY_WIDTH = 25
 _TITLE_BREAK_CHARS = set("，、；：。！？——…—")
+_FOOTNOTE_MARK_CHARS = "※*＊"
+_DATE_TITLE_RE = re.compile(r"^（?\d{4}年\d{1,2}月\d{1,2}日）?$")
 
 
 # ─── Text utilities ──────────────────────────────────
@@ -96,6 +98,30 @@ def smart_split_title(title: str, max_width: float = TITLE_MAX_DISPLAY_WIDTH) ->
     if not rest:
         return [first]
     return [first] + smart_split_title(rest, max_width)
+
+
+def display_article_title(title: str) -> str:
+    """Normalize scraped titles for TOC/article title display."""
+    title = re.sub(rf"[{re.escape(_FOOTNOTE_MARK_CHARS)}]+", "", title or "")
+    title = re.sub(r"\s+", " ", title).strip()
+    match = re.match(r"^(?P<body>.+?)\s*习近平$", title)
+    if match and not title.startswith("习近平"):
+        title = f"习近平：{match.group('body').strip()}"
+    return title
+
+
+def display_article_title_lines(art: Article) -> list[str]:
+    """Normalize article title lines while keeping explicit date lines separate."""
+    raw_lines = art.title_lines if art.title_lines else [art.title]
+    lines = [display_article_title(line) for line in raw_lines]
+    lines = [line for line in lines if line]
+
+    if len(lines) >= 2 and lines[-1] == "习近平" and not lines[0].startswith("习近平"):
+        lines = [f"习近平：{lines[0]}"] + lines[1:-1]
+
+    if not lines:
+        return [display_article_title(art.title)]
+    return lines
 
 
 # ─── Template formatting references ─────────────────
@@ -605,7 +631,7 @@ def _replace_toc_entries(doc, collection: Collection, refs: _TemplateRefs):
             if hl is not None:
                 hl.set(qn("w:anchor"), bookmark_name)
                 # Replace all text runs inside hyperlink with article title
-                _set_hyperlink_title(hl, art.title, bookmark_name)
+                _set_hyperlink_title(hl, display_article_title(art.title), bookmark_name)
 
             sdt_content.append(entry_p)
             global_art_idx += 1
@@ -700,10 +726,13 @@ def _replace_articles(doc, collection: Collection, refs: _TemplateRefs):
 
     for cat_idx, cat_group in enumerate(collection.categories):
         for art_idx_in_cat, art in enumerate(cat_group.articles):
-            raw_title_lines = art.title_lines if art.title_lines else [art.title]
+            raw_title_lines = display_article_title_lines(art)
             title_lines: list[str] = []
             for tl in raw_title_lines:
-                title_lines.extend(smart_split_title(tl))
+                if _DATE_TITLE_RE.match(tl):
+                    title_lines.append(tl)
+                else:
+                    title_lines.extend(smart_split_title(tl))
             body_paragraphs = art.body_paragraphs
             bookmark_name = f"_Toc_Art_{global_art_idx}"
 
